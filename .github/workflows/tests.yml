@@ -2,14 +2,14 @@ name: Tests
 
 on:
   push:
-    branches: [ main, develop ]
+    branches: [ main, develop, Jennifer ]
     paths:
       - '**.py'
       - 'requirements*.txt'
       - 'pytest.ini'
       - '.github/workflows/tests.yml'
   pull_request:
-    branches: [ main, develop ]
+    branches: [ main, develop, Jennifer ]
     paths:
       - '**.py'
       - 'requirements*.txt'
