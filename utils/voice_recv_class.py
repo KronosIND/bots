@@ -3,10 +3,10 @@ Voice recognition and TTS client for Jennifer.
 """
 
 import asyncio
-import concurrent.futures
 import io
 import logging
 import textwrap
+import threading
 
 import discord
 import nltk
@@ -22,6 +22,46 @@ nltk.download('punkt_tab', quiet=True)
 
 logger = logging.getLogger(__name__)
 
+PLAYBACK_TIMEOUT_SECONDS = 300
+
+_silero_models: dict[tuple[str, str], object] = {}
+_silero_lock = threading.Lock()
+
+
+def _get_silero_model(language: str, model_id: str, device: torch.device):
+    """Load (once per process) and return the Silero TTS model.
+
+    Blocking: call from a worker thread, never from the event loop.
+    """
+    key = (language, model_id)
+    with _silero_lock:
+        model = _silero_models.get(key)
+        if model is None:
+            model, _ = torch.hub.load(
+                repo_or_dir='snakers4/silero-models',
+                model='silero_tts',
+                language=language,
+                speaker=model_id,
+                trust_repo=True
+            )
+            model.to(device)
+            _silero_models[key] = model
+            logger.info("Silero TTS model loaded successfully")
+        return model
+
+
+def _resolve_future(future: asyncio.Future) -> None:
+    if not future.done():
+        future.set_result(None)
+
+
+def _log_future_exception(future) -> None:
+    if future.cancelled():
+        return
+    exc = future.exception()
+    if exc is not None:
+        logger.error("Unhandled error in speech processing", exc_info=exc)
+
 
 class VoiceRecvClient(voice_recv.VoiceRecvClient):
     """Voice client with TTS/STT capabilities."""
@@ -29,42 +69,30 @@ class VoiceRecvClient(voice_recv.VoiceRecvClient):
     def __init__(self, bot_config, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.config = bot_config
-        self.loop = asyncio.get_event_loop()
-        self.tts_queue = asyncio.Queue()
-
-        # Initialize Silero model
         self.language = 'en'
         self.model_id = 'v3_en'
         self.device = torch.device("cpu")
-        self.silero_model = None
-        self._load_silero_model()
-
-    def _load_silero_model(self):
-        """Lazy-load Silero model."""
-        try:
-            self.silero_model, _ = torch.hub.load(
-                repo_or_dir='snakers4/silero-models',
-                model='silero_tts',
-                language=self.language,
-                speaker=self.model_id,
-                trust_repo=True
-            )
-            self.silero_model.to(self.device)
-            logger.info("Silero TTS model loaded successfully")
-        except Exception as e:
-            logger.error(f"Error loading Silero model: {e}")
-            self.silero_model = None
+        self._speech_lock = asyncio.Lock()
 
     def handle_audio_processing(self, ctx):
-        """Handle audio processing with speech recognition."""
+        """Handle audio processing with speech recognition.
+
+        Args:
+            ctx: The message that started listening; its channel receives
+                text replies and its author is the fallback speaker.
+        """
         def on_speech_recognized(user, text):
+            if not text:
+                return
             bot_name = self.config.get("Name", "Jennifer").lower()
             logger.info(f"Speech recognized: {text}")
             if bot_name in text.lower():
-                asyncio.run_coroutine_threadsafe(
-                    self.process_recognized_speech(text, ctx),
+                speaker_id = getattr(user, "id", user)
+                future = asyncio.run_coroutine_threadsafe(
+                    self.process_recognized_speech(text, ctx, speaker_id=speaker_id),
                     self.loop
                 )
+                future.add_done_callback(_log_future_exception)
 
         recognizer = self.config.get("recognizer", "whisper")
         sink = SpeechRecognitionSink(
@@ -73,60 +101,98 @@ class VoiceRecvClient(voice_recv.VoiceRecvClient):
         )
         self.listen(sink)
 
-    async def process_recognized_speech(self, text: str, message):
-        """Process recognized speech and generate response."""
-        # Import here to avoid circular dependency
+    def _resolve_speaker(self, speaker_id):
+        if speaker_id is None:
+            return None
+        guild = getattr(self.channel, "guild", None)
+        if guild is None:
+            return None
+        return guild.get_member(speaker_id)
+
+    async def process_recognized_speech(self, text: str, message, speaker_id=None):
+        """Process recognized speech and generate a spoken + text response.
+
+        Args:
+            text: Recognized utterance
+            message: Message whose channel receives the text reply
+            speaker_id: Discord user id of the speaker, if known
+        """
         from utils.utility_functions import generate_response
 
+        speaker = self._resolve_speaker(speaker_id) or message.author
+
+        async with self._speech_lock:
+            try:
+                response_chunks = await generate_response(
+                    self.config,
+                    speaker.id,
+                    speaker.display_name,
+                    {},
+                    message=None,
+                    prompt=text
+                )
+
+                if not response_chunks:
+                    logger.warning("No response generated for speech input")
+                    return
+
+                spoken = []
+                for chunk in response_chunks:
+                    if not chunk or not chunk.strip():
+                        continue
+                    spoken.append(chunk)
+                    audio_bytes_list = await self.text_to_speech(chunk)
+                    if not self.is_connected():
+                        continue
+                    for audio_bytes in audio_bytes_list:
+                        if not await self._play_audio(audio_bytes):
+                            break
+
+                if spoken:
+                    await self._send_chunks(message.channel, "".join(spoken))
+                else:
+                    logger.warning("Speech response was empty")
+
+            except Exception:
+                logger.exception("Error processing speech")
+                try:
+                    await message.channel.send("Sorry, I'm having trouble processing your request.")
+                except discord.HTTPException:
+                    logger.exception("Could not send speech error message")
+
+    async def _play_audio(self, audio_bytes: bytes) -> bool:
+        """Play WAV bytes and wait for playback to finish.
+
+        Returns:
+            False if playback could not start (e.g. music is already playing)
+        """
+        if self.is_playing():
+            logger.info("Voice client is busy; skipping TTS playback")
+            return False
+
+        loop = asyncio.get_running_loop()
+        finished = loop.create_future()
+
+        def after_playback(error):
+            if error:
+                logger.error(f"Playback error: {error}")
+            loop.call_soon_threadsafe(_resolve_future, finished)
+
+        audio_source = discord.FFmpegPCMAudio(io.BytesIO(audio_bytes), pipe=True)
         try:
-            response_chunks = await generate_response(
-                self.config,
-                message.author.id,
-                message.author.display_name,
-                {},
-                message=None,
-                prompt=text
-            )
+            self.play(audio_source, after=after_playback)
+        except discord.ClientException as e:
+            audio_source.cleanup()
+            logger.warning(f"Could not start TTS playback: {e}")
+            return False
 
-            if not response_chunks:
-                logger.warning("No response generated for speech input")
-                return
-
-            concatenated_response = ''
-            for chunk in response_chunks:
-                await self.text_to_speech(chunk)
-                audio_bytes_list = await self.tts_queue.get()
-
-                if audio_bytes_list:
-                    member = message.author
-                    if member.voice:
-                        voice_client = member.voice.channel.guild.voice_client
-                        if voice_client:
-                            for audio_bytes in audio_bytes_list:
-                                audio_source = discord.FFmpegPCMAudio(
-                                    io.BytesIO(audio_bytes),
-                                    pipe=True
-                                )
-                                playback_finished = asyncio.Future()
-
-                                def set_playback_finished(error):
-                                    if error:
-                                        logger.error(f"Playback error: {error}")
-                                    playback_finished.set_result(None)
-
-                                voice_client.play(audio_source, after=set_playback_finished)
-                                await playback_finished
-
-                            concatenated_response += chunk
-
-            if concatenated_response:
-                await self._send_chunks(message.channel, concatenated_response)
-            else:
-                logger.warning("No audio was played")
-
-        except Exception:
-            logger.exception("Error processing speech")
-            await message.channel.send("Sorry, I'm having trouble processing your request.")
+        try:
+            await asyncio.wait_for(finished, timeout=PLAYBACK_TIMEOUT_SECONDS)
+        except asyncio.TimeoutError:
+            logger.warning("TTS playback timed out; stopping")
+            self.stop()
+            return False
+        return True
 
     async def _send_chunks(self, channel, text: str):
         """Send text in Discord-sized chunks."""
@@ -135,38 +201,33 @@ class VoiceRecvClient(voice_recv.VoiceRecvClient):
         chunks = []
 
         for line in lines:
-            wrapped = textwrap.wrap(line, width=max_length, break_long_words=False)
+            wrapped = textwrap.wrap(line, width=max_length, break_long_words=True)
             chunks.extend(wrapped)
 
         for chunk in chunks:
             await channel.send(chunk)
 
-    async def text_to_speech(self, text: str):
-        """Convert text to speech."""
-        if not text:
+    async def text_to_speech(self, text: str) -> list[bytes]:
+        """Convert text to speech.
+
+        Returns:
+            List of WAV byte strings (empty if there is nothing to say or TTS failed)
+        """
+        if not text or not text.strip():
             logger.warning("Received empty text for TTS")
-            return
+            return []
 
         try:
-            loop = asyncio.get_running_loop()
-            with concurrent.futures.ThreadPoolExecutor() as pool:
-                audio_bytes_list = await loop.run_in_executor(
-                    pool,
-                    self._text_to_speech_blocking,
-                    text
-                )
-
-            if audio_bytes_list:
-                self.tts_queue.put_nowait(audio_bytes_list)
-                logger.info("TTS conversion completed")
+            audio_bytes_list = await asyncio.to_thread(self._text_to_speech_blocking, text)
+            logger.info("TTS conversion completed")
+            return audio_bytes_list or []
         except Exception:
             logger.exception("TTS conversion failed")
-            raise
+            return []
 
     def _text_to_speech_blocking(self, text: str):
-        """Blocking TTS conversion (runs in thread pool)."""
-        if self.silero_model is None:
-            raise RuntimeError("Silero model not loaded")
+        """Blocking TTS conversion (runs in a worker thread)."""
+        model = _get_silero_model(self.language, self.model_id, self.device)
 
         sample_rate = 48000
         speaker = self.config.get('SileroSpeaker', 'en_107')
@@ -181,7 +242,7 @@ class VoiceRecvClient(voice_recv.VoiceRecvClient):
         audio_bytes_list = []
 
         for chunk in chunks:
-            audio = self.silero_model.apply_tts(
+            audio = model.apply_tts(
                 text=chunk,
                 speaker=speaker,
                 sample_rate=sample_rate,

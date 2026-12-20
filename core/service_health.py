@@ -40,25 +40,45 @@ class ServiceHealth:
     _failure_count: int = field(default=0, init=False, repr=False)
     _available: bool = field(default=True, init=False, repr=False)
     _last_failure: float = field(default=0.0, init=False, repr=False)
+    _trial_in_flight: bool = field(default=False, init=False, repr=False)
 
     @property
     def is_available(self) -> bool:
-        """True if the service is considered healthy and worth calling."""
+        """True if the service is considered healthy and worth calling.
+
+        After the cooldown expires the breaker goes half-open: exactly one
+        caller gets True (the trial call); others keep getting False until
+        that trial reports success or failure.
+        """
         if self._available:
             return True
-        # Auto-recover after cooldown
-        if time.time() - self._last_failure >= self.cooldown_seconds:
-            logger.info(
-                f"Service '{self.name}' cooldown expired — marking available for retry"
-            )
-            self._available = True
-            self._failure_count = 0
-        return self._available
+        if self._trial_in_flight:
+            # Guard against a trial whose caller never reported back
+            if time.time() - self._last_failure < 2 * self.cooldown_seconds:
+                return False
+        elif time.time() - self._last_failure < self.cooldown_seconds:
+            return False
+        logger.info(
+            f"Service '{self.name}' cooldown expired — allowing one trial call"
+        )
+        self._trial_in_flight = True
+        self._last_failure = time.time() - self.cooldown_seconds
+        return True
 
     def mark_failure(self, error: str = "") -> None:
-        """Record a failure; disable the service if threshold is crossed."""
+        """Record a failure; disable the service if threshold is crossed.
+
+        A failed half-open trial reopens the breaker immediately.
+        """
         self._failure_count += 1
         self._last_failure = time.time()
+        if self._trial_in_flight:
+            self._trial_in_flight = False
+            logger.warning(
+                f"Service '{self.name}' trial call failed — still UNAVAILABLE "
+                f"(cooldown {self.cooldown_seconds}s). Last error: {error}"
+            )
+            return
         if self._failure_count >= self.failure_threshold:
             if self._available:
                 logger.warning(
@@ -73,6 +93,7 @@ class ServiceHealth:
         if not self._available:
             logger.info(f"Service '{self.name}' recovered — marking available")
         self._available = True
+        self._trial_in_flight = False
         self._failure_count = 0
 
     def wait_seconds(self) -> float:
@@ -84,7 +105,7 @@ class ServiceHealth:
 
     def status_summary(self) -> str:
         """Human-readable one-liner for status commands."""
-        if self.is_available:
+        if self._available:
             return f"{self.name}: OK"
         wait = self.wait_seconds()
         return (

@@ -99,8 +99,19 @@ class PersistentQueue:
         self._initialized = True
 
     async def _recover_pending(self):
-        """Load pending tasks from database into memory queue."""
+        """Load pending tasks from database into memory queue.
+
+        Tasks left in ``processing`` by a crash or restart are reset to
+        ``pending`` first so they are retried instead of being stranded.
+        """
         async with aiosqlite.connect(self.db_path) as db:
+            cursor = await db.execute(
+                "UPDATE tasks SET status = 'pending' WHERE status = 'processing'"
+            )
+            await db.commit()
+            if cursor.rowcount and cursor.rowcount > 0:
+                print(f"[Queue] Reset {cursor.rowcount} interrupted tasks to pending")
+
             db.row_factory = aiosqlite.Row
             async with db.execute(
                 "SELECT * FROM tasks WHERE status = 'pending' ORDER BY created_at"
@@ -152,6 +163,7 @@ class PersistentQueue:
             )
             await db.commit()
 
+        task.status = "processing"
         return task
 
     async def mark_done(self, task: Task):
@@ -186,12 +198,17 @@ class PersistentQueue:
                 )
                 await db.commit()
 
-            # Re-queue with capped exponential backoff
+            # Re-queue with capped exponential backoff without blocking the worker
             delay = min(2 ** task.retries, self.max_backoff_seconds)
-            await asyncio.sleep(delay)
-            await self._memory_queue.put(task)
+            asyncio.get_running_loop().call_later(delay, self._requeue, task)
 
         self._memory_queue.task_done()
+
+    def _requeue(self, task: Task) -> None:
+        """Put a task back on the in-memory queue after its backoff delay."""
+        if self._shutdown:
+            return
+        self._memory_queue.put_nowait(task)
 
     def qsize(self) -> int:
         """Return in-memory queue depth.

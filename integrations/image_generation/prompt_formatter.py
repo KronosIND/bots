@@ -65,7 +65,7 @@ class PromptFormatter:
         try:
             # Normalize prompt to string
             if isinstance(prompt, list):
-                prompt = " ".join(prompt)
+                prompt = " ".join(str(p) for p in prompt if p is not None)
 
             # Use the adapter to prepare the backend-specific payload
             payload = self.adapter.prepare_payload(prompt, upscale=upscale, **kwargs)
@@ -139,9 +139,16 @@ class PromptFormatter:
                 if isinstance(value, str):
                     return value
                 elif isinstance(value, dict) and "inputs" in value:
-                    # ComfyUI-style nested prompt
                     inputs = value.get("inputs", {})
                     if "text" in inputs:
                         return inputs["text"]
+                elif isinstance(value, dict):
+                    for node in value.values():
+                        if (
+                            isinstance(node, dict)
+                            and node.get("class_type") == "CLIPTextEncode"
+                            and isinstance(node.get("inputs", {}).get("text"), str)
+                        ):
+                            return node["inputs"]["text"]
 
         return None

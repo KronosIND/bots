@@ -5,14 +5,12 @@ This module provides an adapter for the Automatic1111 Stable Diffusion WebUI API
 which is one of the most popular interfaces for running Stable Diffusion locally.
 """
 
-import base64
-import io
 import logging
 from typing import Any
 
 from PIL import Image
 
-from integrations.image_generation.base_adapter import BaseImageAdapter
+from integrations.image_generation.base_adapter import BaseImageAdapter, decode_base64_image
 
 
 class Automatic1111Adapter(BaseImageAdapter):
@@ -49,6 +47,7 @@ class Automatic1111Adapter(BaseImageAdapter):
             "sampler_index": kwargs.get("sampler", self.config.get("SDSampler", "DPM++ 2M")),
             "scheduler": kwargs.get("scheduler", self.config.get("SDScheduler", "automatic")),
             "cfg_scale": kwargs.get("cfg_scale", self.config.get("SDConfig", 7)),
+            "seed": kwargs.get("seed", -1),
             "self_attention": "yes",
             "enable_hr": upscale,
             "hr_upscaler": "R-ESRGAN 4x+",
@@ -88,20 +87,18 @@ class Automatic1111Adapter(BaseImageAdapter):
         Raises:
             ValueError: If the response format is invalid or image cannot be decoded
         """
+        if not isinstance(response, dict) or not response.get("images"):
+            raise ValueError("No images found in response")
+
         try:
-            if "images" not in response or not response["images"]:
-                raise ValueError("No images found in response")
-
-            image_data = base64.b64decode(response["images"][0])
-            image = Image.open(io.BytesIO(image_data))
-
-            logging.debug(f"Successfully processed image: {image.size}")
-            return image
-
-        except (KeyError, IndexError, base64.binascii.Error) as e:
+            image = decode_base64_image(response["images"][0])
+        except (KeyError, IndexError, TypeError, ValueError) as e:
             error_msg = f"Failed to process Automatic1111 response: {str(e)}"
             logging.error(error_msg)
             raise ValueError(error_msg) from e
+
+        logging.debug(f"Successfully processed image: {image.size}")
+        return image
 
     def get_options_endpoint(self) -> str:
         """Return the options endpoint URL."""

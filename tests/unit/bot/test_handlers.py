@@ -325,10 +325,9 @@ class TestHandleCommand:
         mock_discord_message.content = "!help"
         mock_discord_message.author.id = user_id
 
-        # Pre-populate active_users
-        active_users[user_id] = 0
-
-        with patch("bot.commands.handlers.handle_help_command") as mock_handler:
+        with patch("bot.commands.handlers.handle_help_command") as mock_handler, \
+             patch("bot.commands.handlers.redis_manager.set_active_user",
+                   new_callable=AsyncMock) as mock_set_active:
             mock_handler.return_value = AsyncMock()
 
             await handle_command(
@@ -339,8 +338,9 @@ class TestHandleCommand:
                 history_file_name="test.json",
             )
 
-            # Active user timestamp should be updated
-            assert active_users[user_id] > 0
+            mock_set_active.assert_awaited_once_with(
+                user_id, config.name, config.interaction_timeout
+            )
 
         # Cleanup
         if user_id in active_users:
@@ -462,6 +462,7 @@ class TestHandlerFunctions:
 
         mock_discord_message.author.id = 987654321
         mock_discord_message.author.display_name = "TestUser"
+        mock_discord_message.channel.send = AsyncMock(return_value=MagicMock(edit=AsyncMock()))
 
         # Build a fake client with the agent pre-cached in the dict
         fake_client = OpenClawClient.__new__(OpenClawClient)
@@ -473,7 +474,9 @@ class TestHandlerFunctions:
 
         with patch("bot.commands.handlers.get_client", return_value=fake_client), \
              patch("bot.commands.handlers.delete_openclaw_agent", new=AsyncMock()), \
-             patch("bot.commands.handlers.save_message_histories", new=AsyncMock()):
+             patch("bot.commands.handlers.save_message_histories", new=AsyncMock()), \
+             patch("bot.commands.handlers.history_manager") as mock_history:
+            mock_history.clear_history = AsyncMock()
 
             await handle_recreate_agent_command(
                 message=mock_discord_message,
@@ -746,3 +749,131 @@ class TestVideoGenerationHandlers:
         prompt, image_path = await _parse_video_prompt("!txt2vid")
         assert prompt == ""
         assert image_path is None
+
+
+# =============================================================================
+# Security / Permission Fix Tests
+# =============================================================================
+
+class TestCommandMatching:
+    """Tests for whole-word command matching and metric labels."""
+
+    def test_matches_whole_word_only(self):
+        from bot.commands.handlers import _matches_command
+
+        assert _matches_command("!stop", "!stop") is True
+        assert _matches_command("!stop now", "!stop") is True
+        assert _matches_command("!stopwatch", "!stop") is False
+        assert _matches_command("!playlist foo", "!play") is False
+
+    def test_command_label_is_bounded(self):
+        from bot.commands.handlers import get_command_label
+
+        assert get_command_label("!draw a cat") == "!draw"
+        assert get_command_label("!Check Models") == "!check models"
+        assert get_command_label("!random123") == "unknown"
+
+
+def test_super_user_check_does_not_crash_in_dm(minimal_config_dict):
+    """A DM author is a discord.User with no guild_permissions attribute."""
+    from core.config import JenniferConfig
+    config = JenniferConfig._migrate_legacy(minimal_config_dict)
+
+    message = MagicMock()
+    message.author = MagicMock(spec=["id", "display_name"])
+    message.author.id = 999999999
+
+    assert is_super_user_or_moderator(message, config) is False
+
+
+@pytest.mark.asyncio
+class TestSecurityFixes:
+    """Tests for permission and content-safety fixes."""
+
+    async def test_teamviewer_denied_for_non_power_user_in_dm(
+        self, mock_discord_dm, minimal_config_dict
+    ):
+        from bot.commands.handlers import handle_teamviewer_command
+        from core.config import JenniferConfig
+        config = JenniferConfig._migrate_legacy(minimal_config_dict)
+
+        mock_discord_dm.author.id = 999999999
+
+        with patch("utils.teamviewer.teamviewer", new=AsyncMock()) as mock_tv:
+            await handle_teamviewer_command(message=mock_discord_dm, config=config)
+            mock_tv.assert_not_called()
+
+        sent_message = mock_discord_dm.channel.send.call_args[0][0]
+        assert "permission denied" in sent_message.lower()
+
+    async def test_teamviewer_denied_for_guild_moderator(
+        self, mock_discord_message, minimal_config_dict
+    ):
+        from bot.commands.handlers import handle_teamviewer_command
+        from core.config import JenniferConfig
+        config = JenniferConfig._migrate_legacy(minimal_config_dict)
+
+        mock_discord_message.author.id = 999999999
+        mock_discord_message.author.guild_permissions = MagicMock()
+        mock_discord_message.author.guild_permissions.administrator = True
+
+        with patch("utils.teamviewer.teamviewer", new=AsyncMock()) as mock_tv:
+            await handle_teamviewer_command(message=mock_discord_message, config=config)
+            mock_tv.assert_not_called()
+
+    async def test_draw_refuses_prohibited_prompt(
+        self, mock_discord_message, minimal_config_dict
+    ):
+        from bot.commands.handlers import PROHIBITED_REFUSAL, handle_draw_command
+        from core.config import JenniferConfig
+        config = JenniferConfig._migrate_legacy(minimal_config_dict)
+
+        with patch("bot.commands.handlers.image_queue") as mock_queue:
+            mock_queue.put = AsyncMock()
+
+            await handle_draw_command(
+                message=mock_discord_message,
+                config=config,
+                command="!draw loli",
+                command_lower="!draw loli",
+            )
+
+            mock_queue.put.assert_not_called()
+
+        mock_discord_message.channel.send.assert_called_once_with(PROHIBITED_REFUSAL)
+
+    async def test_router_refuses_prohibited_command(
+        self, mock_discord_message, minimal_config_dict
+    ):
+        from bot.commands.handlers import PROHIBITED_REFUSAL
+        from core.config import JenniferConfig
+        config = JenniferConfig._migrate_legacy(minimal_config_dict)
+
+        with patch("bot.commands.handlers.handle_txt2vid_command") as mock_handler:
+            result = await handle_command(
+                message=mock_discord_message,
+                config=config,
+                user_message_histories={},
+                bot=MagicMock(),
+                history_file_name="test.json",
+                parsed_command="!txt2vid loli",
+            )
+            mock_handler.assert_not_called()
+
+        assert result is True
+        mock_discord_message.channel.send.assert_called_once_with(PROHIBITED_REFUSAL)
+
+    async def test_play_rejects_internal_address(self):
+        from bot.commands.music import resolve_play_query
+
+        with pytest.raises(ValueError):
+            await resolve_play_query("http://127.0.0.1:8080/secret")
+        with pytest.raises(ValueError):
+            await resolve_play_query("file:///etc/passwd")
+
+    async def test_play_plain_text_is_search(self):
+        from bot.commands.music import resolve_play_query
+
+        assert await resolve_play_query("never gonna give you up") == (
+            "ytsearch1:never gonna give you up"
+        )

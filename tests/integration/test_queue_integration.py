@@ -158,7 +158,7 @@ class TestQueueIntegration:
     async def test_queue_stats_accuracy(self, temp_data_dir: Path):
         """Test that queue stats are accurate."""
         db_path = temp_data_dir / "stats.db"
-        queue = PersistentQueue(str(db_path))
+        queue = PersistentQueue(str(db_path), max_retries=1)
         await queue.initialize()
 
         # Initial stats

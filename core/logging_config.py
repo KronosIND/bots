@@ -25,7 +25,12 @@ def setup_logging(
     # Standard python logging configuration
     root_logger = logging.getLogger()
     root_logger.setLevel(getattr(logging, log_level.upper(), logging.INFO))
-    root_logger.handlers.clear()
+    for old_handler in list(root_logger.handlers):
+        root_logger.removeHandler(old_handler)
+        try:
+            old_handler.close()
+        except Exception:
+            pass
 
     # Console Handler (Human-readable for stdout)
     console_handler = logging.StreamHandler(sys.stdout)

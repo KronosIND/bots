@@ -20,6 +20,15 @@ from utils.video_gen import (
 # VideoConfig Fixtures
 # =============================================================================
 
+@pytest.fixture(autouse=True)
+def reset_shared_rate_limiters():
+    """Isolate the module-level rate limiters between tests."""
+    import utils.video_gen as video_gen
+    video_gen._rate_limiters.clear()
+    yield
+    video_gen._rate_limiters.clear()
+
+
 @pytest.fixture
 def zai_config():
     """VideoConfig for Z.AI backend."""

@@ -48,12 +48,14 @@ class PersonalityManager:
         if not profile:
             return default
             
-        prompt = profile.get("system_prompt", default)
-        
+        prompt = profile.get("system_prompt") or default
+
         # Optionally append dynamic instructions based on traits
-        traits = profile.get("traits", [])
+        traits = profile.get("traits") or []
+        if isinstance(traits, str):
+            traits = [traits]
         if traits:
-            prompt += f"\n\nPersonality Traits: {', '.join(traits)}"
+            prompt += f"\n\nPersonality Traits: {', '.join(str(t) for t in traits)}"
             
         return prompt
 

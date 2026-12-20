@@ -26,6 +26,37 @@ ADAPTER_REGISTRY: dict[str, type[BaseImageAdapter]] = {
 }
 
 
+class ConfigOverlay:
+    """Read-only view over a config that overrides selected keys.
+
+    Lets adapters see backend-specific values (e.g. ``SDURL``) without
+    mutating the shared config object, whose nested Pydantic models would
+    otherwise be written through by ``__setitem__``.
+    """
+
+    def __init__(self, base: Any, overrides: dict[str, Any]):
+        self._base = base
+        self._overrides = dict(overrides)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        if key in self._overrides:
+            return self._overrides[key]
+        return self._base.get(key, default)
+
+    def __getitem__(self, key: str) -> Any:
+        if key in self._overrides:
+            return self._overrides[key]
+        return self._base[key]
+
+    def __contains__(self, key: str) -> bool:
+        return key in self._overrides or key in self._base
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("_"):
+            raise AttributeError(name)
+        return getattr(self._base, name)
+
+
 def get_available_adapters() -> list:
     """
     Get a list of available adapter names.
@@ -92,26 +123,18 @@ def create_adapter_from_config(config: dict[str, Any]) -> BaseImageAdapter:
         logging.warning("SDBackend not specified in config, defaulting to 'automatic1111'")
         backend = "automatic1111"
 
-    # Work on a shallow copy so we never mutate the caller's config object.
-    # (Pydantic models support model_copy(); plain dicts support .copy().)
-    try:
-        effective_config = config.model_copy()
-    except AttributeError:
-        effective_config = dict(config)
-
-    # Select the appropriate URL based on backend
     backend_lower = backend.lower()
+    override_url = None
     if backend_lower in ["comfyui", "comfy"]:
-        comfy_url = config.get("SDComfyURL")
-        logging.debug(f"ComfyUI URL resolution: SDURL={config.get('SDURL')}, SDComfyURL={comfy_url}")
-        if comfy_url:
-            effective_config["SDURL"] = comfy_url
-            logging.info(f"Using ComfyUI URL: {comfy_url}")
+        override_url = config.get("SDComfyURL")
+        logging.debug(f"ComfyUI URL resolution: SDURL={config.get('SDURL')}, SDComfyURL={override_url}")
     elif backend_lower in ["invokeai", "invoke"]:
-        invoke_url = config.get("SDInvokeURL")
-        if invoke_url:
-            effective_config["SDURL"] = invoke_url
-            logging.info(f"Using InvokeAI URL: {invoke_url}")
+        override_url = config.get("SDInvokeURL")
+
+    effective_config = config
+    if override_url:
+        effective_config = ConfigOverlay(config, {"SDURL": override_url})
+        logging.debug(f"Using {backend_lower} URL: {override_url}")
 
     return create_adapter(backend, effective_config)
 

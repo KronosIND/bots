@@ -168,7 +168,7 @@ class TestAdapterIntegration:
 
         assert isinstance(adapter, InvokeAIAdapter)
         assert adapter.name == "invokeai"
-        assert adapter.get_generation_endpoint() == "http://localhost:9090/api/v1/images/generate"
+        assert adapter.get_generation_endpoint() == "http://localhost:9090/api/v1/queue/default/enqueue_batch"
 
     def test_create_adapter_from_config_defaults(self):
         """Test that missing SDBackend defaults to automatic1111."""

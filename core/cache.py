@@ -18,10 +18,13 @@ logger = logging.getLogger(__name__)
 class CacheManager:
     """Asynchronous disk-based cache using SQLite."""
 
-    def __init__(self, db_path: str = "data/cache.db", default_ttl: int = 3600):
+    def __init__(self, db_path: str = "data/cache.db", default_ttl: int = 3600,
+                 cleanup_interval: float = 600.0):
         self.db_path = Path(db_path)
         self.default_ttl = default_ttl
+        self.cleanup_interval = cleanup_interval
         self._initialized = False
+        self._last_cleanup = 0.0
 
     async def initialize(self):
         """Initialize the cache database schema."""
@@ -92,12 +95,16 @@ class CacheManager:
                 """,
                 (key, value_json, expires_at, now),
             )
+            if now - self._last_cleanup >= self.cleanup_interval:
+                self._last_cleanup = now
+                await db.execute("DELETE FROM cache WHERE expires_at < ?", (now,))
             await db.commit()
 
     async def cleanup(self):
         """Remove expired entries from the cache."""
         await self.initialize()
         now = time.time()
+        self._last_cleanup = now
         async with aiosqlite.connect(self.db_path) as db:
             await db.execute("DELETE FROM cache WHERE expires_at < ?", (now,))
             await db.commit()

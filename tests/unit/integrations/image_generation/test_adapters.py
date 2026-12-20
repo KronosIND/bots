@@ -98,6 +98,24 @@ class TestAdapterFactory:
             adapter = create_adapter(alias, config)
             assert isinstance(adapter, Automatic1111Adapter), f"Failed for alias: {alias}"
 
+    @pytest.mark.parametrize("backend,url_key,url_field", [
+        ("comfyui", "comfy_url", "SDComfyURL"),
+        ("invokeai", "invoke_url", "SDInvokeURL"),
+    ])
+    def test_create_adapter_from_config_does_not_mutate_config(self, backend, url_key, url_field):
+        from core.config import JenniferConfig, SDConfig
+        from integrations.image_generation import create_adapter_from_config
+
+        config = JenniferConfig(sd=SDConfig(
+            backend=backend, url="http://a1111:7860", **{url_key: "http://other:1234"}
+        ))
+        adapter = create_adapter_from_config(config)
+
+        assert adapter.get_base_url() == "http://other:1234"
+        assert config.sd.url == "http://a1111:7860"
+        assert config["SDURL"] == "http://a1111:7860"
+        assert config.get(url_field) == "http://other:1234"
+
     def test_create_adapter_unknown_backend(self):
         """Test that unknown backends raise ValueError."""
         with pytest.raises(ValueError) as exc_info:
@@ -273,6 +291,23 @@ class TestAutomatic1111Adapter:
         assert adapter.parse_models_list([]) == []
         assert adapter.parse_models_list(None) == []
 
+    def test_payload_has_explicit_seed(self, adapter):
+        assert adapter.prepare_payload("x")["seed"] == -1
+        assert adapter.prepare_payload("x", seed=123)["seed"] == 123
+
+    def test_process_response_invalid_base64(self, adapter):
+        with pytest.raises(ValueError):
+            adapter.process_response({"images": ["not-an-image!!"]})
+
+    @pytest.mark.parametrize("current,configured,expected", [
+        ("cyberrealistic_classic40.safetensors [abc123]", "cyberrealistic_classic40", True),
+        ("sub/Model.ckpt [deadbeef]", "model", True),
+        ("model-a.safetensors [abc]", "model-b", False),
+        (None, "model", False),
+    ])
+    def test_models_match(self, adapter, current, configured, expected):
+        assert adapter.models_match(current, configured) is expected
+
 
 # =============================================================================
 # ComfyUI Adapter Tests
@@ -405,6 +440,30 @@ class TestComfyUIAdapter:
         assert adapter.parse_models_list(None) == []
         assert adapter.parse_models_list(["invalid"]) == []
 
+    def test_parse_models_list_combo_format(self, adapter):
+        models_data = {
+            "CheckpointLoaderSimple": {
+                "input": {"required": {"ckpt_name": ["COMBO", {"options": ["a.safetensors", "b.ckpt"]}]}}
+            }
+        }
+        assert adapter.parse_models_list(models_data) == ["a.safetensors", "b.ckpt"]
+
+    def test_get_image_endpoint_encodes_query(self, adapter):
+        endpoint = adapter.get_image_endpoint("my image&x.png", "sub dir")
+        assert "filename=my+image%26x.png" in endpoint
+        assert "subfolder=sub+dir" in endpoint
+
+    def test_cache_params_are_deterministic_with_fixed_seed(self, adapter):
+        first = adapter.prepare_payload("a cat", seed=7)
+        second = adapter.prepare_payload("a cat", seed=7)
+        assert first["client_id"] != second["client_id"]
+        assert adapter.get_cache_params(first) == adapter.get_cache_params(second)
+
+    def test_random_seed_when_not_fixed(self, adapter):
+        payload = adapter.prepare_payload("a cat")
+        seeds = [n["inputs"]["seed"] for n in payload["prompt"].values() if n["class_type"] == "KSampler"]
+        assert len(seeds) == 1 and 0 <= seeds[0] <= 2**32 - 1
+
 
 # =============================================================================
 # InvokeAI Adapter Tests
@@ -441,7 +500,7 @@ class TestInvokeAIAdapter:
 
     def test_get_generation_endpoint(self, adapter):
         """Test generation endpoint."""
-        assert adapter.get_generation_endpoint() == "http://localhost:9090/api/v1/images/generate"
+        assert adapter.get_generation_endpoint() == "http://localhost:9090/api/v1/queue/default/enqueue_batch"
 
     def test_get_options_endpoint(self, adapter):
         """Test options endpoint."""
@@ -449,7 +508,7 @@ class TestInvokeAIAdapter:
 
     def test_get_models_endpoint(self, adapter):
         """Test models endpoint."""
-        assert adapter.get_models_endpoint() == "http://localhost:9090/api/v1/models/"
+        assert adapter.get_models_endpoint() == "http://localhost:9090/api/v2/models/?model_type=main"
 
     def test_get_refresh_models_endpoint(self, adapter):
         """Test that InvokeAI doesn't have explicit refresh endpoint."""
@@ -562,10 +621,79 @@ class TestInvokeAIAdapter:
         assert adapter.parse_current_model({}) is None
 
     def test_create_model_switch_payload(self, adapter):
-        """Test model switch payload creation."""
-        # InvokeAI has limited model switching support
-        payload = adapter.create_model_switch_payload("new-model")
-        assert payload == {"model_name": "new-model"}
+        """InvokeAI selects models per graph, so there is no global switch."""
+        assert adapter.create_model_switch_payload("new-model") == {}
+
+    def test_parse_current_model_ignores_non_dict_model(self, adapter):
+        assert adapter.parse_current_model({"model": "just-a-string"}) is None
+
+    def test_process_response_item_without_inline_image(self, adapter):
+        with pytest.raises(ValueError):
+            adapter.process_response({"items": [{"image_name": "abc.png"}]})
+
+    def test_image_by_name_endpoint_is_quoted(self, adapter):
+        endpoint = adapter.get_image_by_name_endpoint("a b/c.png")
+        assert endpoint == "http://localhost:9090/api/v1/images/i/a%20b%2Fc.png/full"
+
+    def test_graph_scheduler_mapping(self, adapter):
+        assert adapter._graph_scheduler("DPM++ 2M", "karras") == "dpmpp_2m_k"
+        assert adapter._graph_scheduler("Euler a", "automatic") == "euler_a"
+        assert adapter._graph_scheduler("Nonsense", "karras") == "euler_k"
+        assert adapter._graph_scheduler("dpmpp_2m_k", "karras") == "dpmpp_2m_k"
+
+    @pytest.mark.parametrize("base,loader_type,prompt_type", [
+        ("sd-1", "main_model_loader", "compel"),
+        ("sdxl", "sdxl_model_loader", "sdxl_compel_prompt"),
+    ])
+    def test_build_graph(self, adapter, base, loader_type, prompt_type):
+        payload = adapter.prepare_payload("a cat", seed=42, width=515)
+        model = {"key": "k1", "hash": "h", "name": "test-model", "base": base, "type": "main"}
+        graph = adapter.build_graph(payload, model)
+
+        nodes = graph["nodes"]
+        assert nodes["model_loader"]["type"] == loader_type
+        assert nodes["model_loader"]["model"] == model
+        assert nodes["positive"]["type"] == prompt_type
+        assert nodes["positive"]["prompt"] == "masterpiece, best qualitya cat"
+        assert nodes["noise"]["seed"] == 42
+        assert nodes["noise"]["width"] == 512
+        assert nodes["l2i"]["is_intermediate"] is False
+        for node_id, node in nodes.items():
+            assert node["id"] == node_id
+
+        edge_pairs = {
+            (e["source"]["node_id"], e["source"]["field"], e["destination"]["node_id"], e["destination"]["field"])
+            for e in graph["edges"]
+        }
+        assert ("model_loader", "unet", "denoise", "unet") in edge_pairs
+        assert ("denoise", "latents", "l2i", "latents") in edge_pairs
+        assert ("model_loader", "vae", "l2i", "vae") in edge_pairs
+        for src, _, dst, _ in edge_pairs:
+            assert src in nodes and dst in nodes
+
+    def test_build_graph_random_seed_in_range(self, adapter):
+        payload = adapter.prepare_payload("a cat")
+        model = {"key": "k1", "base": "sd-1", "type": "main"}
+        seed = adapter.build_graph(payload, model)["nodes"]["noise"]["seed"]
+        assert 0 <= seed <= 2**32 - 1
+
+    def test_build_graph_unsupported_base(self, adapter):
+        from integrations.image_generation import ImageBackendError
+
+        with pytest.raises(ImageBackendError):
+            adapter.build_graph(adapter.prepare_payload("x"), {"key": "k", "base": "flux"})
+
+    def test_extract_output_image_name_uses_prepared_mapping(self, adapter):
+        item = {
+            "session": {
+                "source_prepared_mapping": {"l2i": ["prep-1"]},
+                "results": {
+                    "prep-0": {"type": "latents_output"},
+                    "prep-1": {"type": "image_output", "image": {"image_name": "out.png"}},
+                },
+            }
+        }
+        assert adapter._extract_output_image_name(item, "l2i") == "out.png"
 
     def test_parse_models_list_direct(self, adapter):
         """Test parsing direct models list."""

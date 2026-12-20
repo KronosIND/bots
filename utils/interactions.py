@@ -138,14 +138,14 @@ async def handle_message_processing(
             return
 
         # Normalize response
-        response_text = ' '.join(str(r) for r in response) if isinstance(response, list) else str(response)
+        response_text = ''.join(str(r) for r in response) if isinstance(response, list) else str(response)
         if not response_text.strip():
             return
 
         # Add bot response to history
         bot_name = config.get("Name", "Jennifer")
         await add_message_to_history(
-            config, 'assistant', bot_name, bot_name,
+            config, 'assistant', user_id, bot_name,
             response_text, user_message_histories, history_file_name
         )
 

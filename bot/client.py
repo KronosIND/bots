@@ -8,8 +8,9 @@ import contextlib
 import logging
 import os
 import time
-from pathlib import Path
-from typing import Dict, Any, List, Optional
+import weakref
+from types import SimpleNamespace
+from typing import Optional
 
 import discord
 from discord.ext import tasks
@@ -18,28 +19,31 @@ from discord import app_commands
 from core.config import JenniferConfig, watch_config
 from core.logging_config import setup_logging
 from core.persistent_queue import PersistentQueue, Task, TaskManager
-from core.tracing import get_tracer, SpanStatus
+from core.tracing import get_tracer
 from core.history import history_manager
 from core.metrics import (
-    MESSAGES_RECEIVED, COMMANDS_EXECUTED, ACTIVE_USERS, 
+    MESSAGES_RECEIVED, COMMANDS_EXECUTED, ACTIVE_USERS,
     QUEUE_DEPTH, start_metrics_server, MetricsContext
 )
 from core.health import monitor as health_monitor
 from core.redis_client import redis_manager
 from utils.sanitization import get_sanitizer
 
+import bot.commands.handlers as handlers
 from bot.commands.handlers import (
+    PROHIBITED_REFUSAL,
+    extract_prefixed_command,
+    get_command_label,
     handle_command,
-    handle_messages as process_message,
-    image_queue as global_image_queue,
-    video_queue as global_video_queue,
-    message_queue as global_message_queue,
 )
-from bot.commands.music import cleanup_empty_voice_channels
+from bot.commands.music import cleanup_empty_voice_channels, close_all_players
 from bot.commands.slash_commands import register_slash_commands
 
 logger = logging.getLogger(__name__)
 tracer = get_tracer()
+
+MESSAGE_WORKER_COUNT = 4
+DEFAULT_FILE_SIZE_LIMIT = 10 * 1024 * 1024
 
 
 class JenniferBot(discord.AutoShardedClient):
@@ -48,6 +52,7 @@ class JenniferBot(discord.AutoShardedClient):
     def __init__(self, config: JenniferConfig, config_path: str = "config/config.json", **kwargs):
         # Enable all intents
         intents = discord.Intents.all()
+        kwargs.setdefault("allowed_mentions", discord.AllowedMentions.none())
 
         super().__init__(
             intents=intents,
@@ -65,9 +70,7 @@ class JenniferBot(discord.AutoShardedClient):
         self.video_queue: PersistentQueue = self.task_manager.get_queue("video")
         self.message_queue: PersistentQueue = self.task_manager.get_queue("message")
 
-        # Set global references for command handlers (Legacy compatibility)
-        global global_image_queue, global_video_queue, global_message_queue
-        import bot.commands.handlers as handlers
+        # Share queues with command handlers
         handlers.image_queue = self.image_queue
         handlers.video_queue = self.video_queue
         handlers.message_queue = self.message_queue
@@ -76,6 +79,11 @@ class JenniferBot(discord.AutoShardedClient):
         self._cleanup_task = None
         self._config_watcher_task = None
         self._queue_workers = []
+        self._background_tasks: set[asyncio.Task] = set()
+        self._user_locks: weakref.WeakValueDictionary[int, asyncio.Lock] = (
+            weakref.WeakValueDictionary()
+        )
+        self._closing = False
     
     async def setup_hook(self):
         """Called when bot is starting up."""
@@ -83,7 +91,11 @@ class JenniferBot(discord.AutoShardedClient):
         await self.task_manager.initialize_all()
         await history_manager.initialize(bot_name=self.config.name)
 
-        
+        try:
+            await redis_manager.connect()
+        except Exception as e:
+            logger.error(f"Redis unavailable, continuing without active-user tracking: {e}")
+
         # Start health and metrics servers
         health_monitor.bot = self
         await health_monitor.start()
@@ -93,7 +105,8 @@ class JenniferBot(discord.AutoShardedClient):
         self._cleanup_task = self.loop.create_task(cleanup_empty_voice_channels(self))
         self._queue_workers.append(self.loop.create_task(self._image_worker()))
         self._queue_workers.append(self.loop.create_task(self._video_worker()))
-        self._queue_workers.append(self.loop.create_task(self._message_worker()))
+        for _ in range(MESSAGE_WORKER_COUNT):
+            self._queue_workers.append(self.loop.create_task(self._message_worker()))
 
         # Start live config watcher
         self._config_watcher_task = self.loop.create_task(
@@ -131,6 +144,12 @@ class JenniferBot(discord.AutoShardedClient):
             logger.info(f"Log level changed to {new_config.log_level}")
 
         logger.info(f"Config reloaded live - name={new_config.name}")
+
+    def _mark_failed_in_background(self, queue: PersistentQueue, task: Task, error: str) -> None:
+        """Run mark_failed (which may sleep for retry backoff) without stalling the worker."""
+        bg_task = asyncio.create_task(queue.mark_failed(task, error))
+        self._background_tasks.add(bg_task)
+        bg_task.add_done_callback(self._background_tasks.discard)
     
     async def _image_worker(self):
         """Worker for processing image generation tasks."""
@@ -148,12 +167,24 @@ class JenniferBot(discord.AutoShardedClient):
                             await self.image_queue.mark_done(task)
                         except Exception as e:
                             logger.exception(f"Error in image task: {e}")
-                            await self.image_queue.mark_failed(task, str(e))
+                            self._mark_failed_in_background(self.image_queue, task, str(e))
             except asyncio.CancelledError:
                 break
             except Exception as e:
                 logger.error(f"Unexpected image worker error: {e}")
                 await asyncio.sleep(1)
+
+    async def _resolve_author(self, channel, user_id: int, user_name: Optional[str]):
+        """Resolve the requesting user, falling back to a minimal stand-in."""
+        guild = getattr(channel, "guild", None)
+        if guild is not None:
+            member = guild.get_member(user_id)
+            if member is not None:
+                return member
+        user = self.get_user(user_id)
+        if user is not None:
+            return user
+        return SimpleNamespace(id=user_id, display_name=user_name or str(user_id))
 
     async def _process_image_task(self, task: Task):
         """Process a single image generation task."""
@@ -167,14 +198,24 @@ class JenniferBot(discord.AutoShardedClient):
         
         try:
             draw_msg = await channel.fetch_message(payload["message_id"])
-            orig_id = payload.get("original_message_id", payload["message_id"])
-            original_message = await channel.fetch_message(orig_id)
-        except discord.NotFound: return
-        
+        except discord.NotFound:
+            return
+
+        author = await self._resolve_author(
+            channel, payload.get("user_id", task.user_id), payload.get("user_name")
+        )
+        request = SimpleNamespace(
+            id=payload["message_id"],
+            channel=channel,
+            author=author,
+            guild=getattr(channel, "guild", None),
+            content=payload.get("message_content", ""),
+        )
+
         async with channel.typing():
             from utils.image_gen import handle_image_generation
             # Pass None for histories to trigger HistoryManager fallback in interactions.py
-            await handle_image_generation(self.config, original_message, None, self, draw_msg)
+            await handle_image_generation(self.config, request, None, self, draw_msg)
 
     async def _video_worker(self):
         """Worker for processing video generation tasks."""
@@ -188,7 +229,7 @@ class JenniferBot(discord.AutoShardedClient):
                         await self.video_queue.mark_done(task)
                     except Exception as e:
                         logger.exception(f"Error in video task: {e}")
-                        await self.video_queue.mark_failed(task, str(e))
+                        self._mark_failed_in_background(self.video_queue, task, str(e))
             except asyncio.CancelledError:
                 break
             except Exception as e:
@@ -196,7 +237,10 @@ class JenniferBot(discord.AutoShardedClient):
                 await asyncio.sleep(1)
 
     async def _process_video_task(self, task: Task):
-        """Process a single video generation task."""
+        """Process a single video generation task.
+
+        Generation is expensive, so failures are reported to the user instead of retried.
+        """
         payload = task.payload
         channel = await self._resolve_channel(
             payload["channel_id"], user_id=payload.get("user_id")
@@ -207,22 +251,46 @@ class JenniferBot(discord.AutoShardedClient):
         
         try:
             vid_msg = await channel.fetch_message(payload["message_id"])
-        except discord.NotFound: return
-        
-        await vid_msg.edit(content=f"{vid_msg.content}\n\n⏳ Generating video...")
-        
-        from utils.video_gen import VideoGenerator
-        generator = VideoGenerator(self.config.video)
-        
-        video_path = await generator.generate(
-            prompt=payload["prompt"],
-            output_dir="data/videos",
-            user_id=task.user_id,
-            image_path=payload.get("image_path"),
-        )
-        
-        await channel.send(f"🎬 Done!", file=discord.File(video_path))
-        await vid_msg.delete()
+        except discord.NotFound:
+            return
+
+        base_content = vid_msg.content.split("\n\n⏳")[0]
+        await vid_msg.edit(content=f"{base_content}\n\n⏳ Generating video...")
+
+        video_path = None
+        try:
+            from utils.video_gen import VideoGenerator
+            generator = VideoGenerator(self.config.video)
+
+            video_path = await generator.generate(
+                prompt=payload["prompt"],
+                output_dir="data/videos",
+                user_id=task.user_id,
+                image_path=payload.get("image_path"),
+            )
+
+            guild = getattr(channel, "guild", None)
+            size_limit = getattr(guild, "filesize_limit", None) or DEFAULT_FILE_SIZE_LIMIT
+            file_size = await asyncio.to_thread(os.path.getsize, video_path)
+            if file_size > size_limit:
+                await vid_msg.edit(
+                    content=f"{base_content}\n\n❌ The video is too large to upload "
+                    f"({file_size / (1024 * 1024):.1f} MB)."
+                )
+                return
+
+            await channel.send("🎬 Done!", file=discord.File(video_path))
+            await vid_msg.delete()
+        except Exception as e:
+            logger.exception(f"Video generation failed for task {task.id}: {e}")
+            with contextlib.suppress(discord.HTTPException):
+                await vid_msg.edit(
+                    content=f"{base_content}\n\n❌ Video generation failed: {str(e)[:200]}"
+                )
+        finally:
+            if video_path:
+                with contextlib.suppress(OSError):
+                    await asyncio.to_thread(os.remove, video_path)
 
     async def _message_worker(self):
         """Worker for processing chat message tasks."""
@@ -236,12 +304,19 @@ class JenniferBot(discord.AutoShardedClient):
                         await self.message_queue.mark_done(task)
                     except Exception as e:
                         logger.exception(f"Error in message task: {e}")
-                        await self.message_queue.mark_failed(task, str(e))
+                        self._mark_failed_in_background(self.message_queue, task, str(e))
             except asyncio.CancelledError:
                 break
             except Exception as e:
                 logger.error(f"Unexpected message worker error: {e}")
                 await asyncio.sleep(1)
+
+    def _get_user_lock(self, user_id: int) -> asyncio.Lock:
+        lock = self._user_locks.get(user_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._user_locks[user_id] = lock
+        return lock
 
     async def _process_message_task(self, task: Task):
         """Process a single chat message task."""
@@ -256,10 +331,13 @@ class JenniferBot(discord.AutoShardedClient):
         
         try:
             message = await channel.fetch_message(payload["message_id"])
-        except discord.NotFound: return
-        
-        # Pass None for histories to trigger HistoryManager fallback
-        await handle_message_processing(self.config, message, None, None)
+        except discord.NotFound:
+            return
+
+        # Keep each user's messages in order while different users run in parallel.
+        async with self._get_user_lock(task.user_id):
+            # Pass None for histories to trigger HistoryManager fallback
+            await handle_message_processing(self.config, message, None, None)
 
     @tasks.loop(minutes=1)
     async def _periodic_updates(self):
@@ -281,6 +359,34 @@ class JenniferBot(discord.AutoShardedClient):
             logger.error(f"Periodic update error: {e}")
 
     # =======================================================================
+    # Access Checks
+    # =======================================================================
+
+    def can_respond_in(self, channel, user_id: int) -> bool:
+        """Check ignored users, the channel allowlist and the DM allowlist.
+
+        Threads are allowed when their parent channel is allowed.
+        """
+        config = self.config
+        if config.is_ignored_user(user_id):
+            return False
+
+        if channel is None:
+            return False
+
+        if isinstance(channel, discord.DMChannel):
+            return (
+                config.allow_dm_responses
+                or user_id in config.allowed_dm_users
+                or config.is_power_user(user_id)
+            )
+
+        if isinstance(channel, discord.Thread):
+            return config.is_allowed_channel(channel.parent_id)
+
+        return config.is_allowed_channel(channel.id)
+
+    # =======================================================================
     # Discord Event Handlers
     # =======================================================================
     
@@ -295,57 +401,58 @@ class JenniferBot(discord.AutoShardedClient):
         with tracer._otel_tracer.start_as_current_span("on_message") as span:
             span.set_attribute("user_id", message.author.id)
             span.set_attribute("channel_id", message.channel.id)
-            
-            # Safety check
-            is_safe, reason = self.sanitizer.check_safety(message.content)
-            if not is_safe:
-                logger.warning(f"Unsafe message from {message.author.id}: {reason}")
-                await message.channel.send(f"⚠️ Sorry, I can't process that message: {reason}")
-                return
-
             await self._process_incoming_message(message)
 
     async def _process_incoming_message(self, message: discord.Message):
-        # Filtering logic
-        if self.config.is_ignored_user(message.author.id): return
-        
-        # Check allowed channels
-        if (
-            not isinstance(message.channel, (discord.DMChannel, discord.Thread))
-            and not self.config.is_allowed_channel(message.channel.id)
-        ):
+        if not self.can_respond_in(message.channel, message.author.id):
             return
-            
-        from bot.commands.handlers import extract_prefixed_command
-        parsed_command = extract_prefixed_command(message.content.strip(), self.config.name, self.user.id)
-        
+
+        parsed_command = extract_prefixed_command(
+            message.content.strip(), self.config.name, self.user.id
+        )
+
+        if not parsed_command and not await self._should_respond(message):
+            return
+
+        # Safety check only on messages we are going to act on
+        is_safe, reason = self.sanitizer.check_safety(message.content)
+        if not is_safe:
+            logger.warning(f"Unsafe message from {message.author.id}: {reason}")
+            if reason == "PROHIBITED_CONTENT":
+                await message.channel.send(PROHIBITED_REFUSAL)
+            return
+
         if parsed_command:
-            COMMANDS_EXECUTED.labels(command=parsed_command.split()[0], status="success").inc()
-            # Note: Histories are passed as {} to maintain legacy handler signature compatibility
-            await handle_command(message, self.config, {}, self, "", parsed_command)
+            label = get_command_label(parsed_command)
+            try:
+                # Histories are passed as {} to maintain legacy handler signature compatibility
+                await handle_command(message, self.config, {}, self, "", parsed_command)
+            except Exception:
+                COMMANDS_EXECUTED.labels(command=label, status="error").inc()
+                raise
+            COMMANDS_EXECUTED.labels(command=label, status="success").inc()
             return
 
-        await self._handle_conversation(message)
-    
-    async def _handle_conversation(self, message: discord.Message):
-        user_id = message.author.id
-        
-        # Check if we should respond
-        should_respond = False
-        is_active = await redis_manager.is_user_active(user_id, self.config.name)
+        await redis_manager.set_active_user(
+            message.author.id, self.config.name, self.config.interaction_timeout
+        )
+        await self._queue_message(message)
 
+    async def _should_respond(self, message: discord.Message) -> bool:
+        """Decide whether a non-command message should get a conversational reply."""
         if isinstance(message.channel, discord.DMChannel):
-            should_respond = self.config.allow_dm_responses or user_id in self.config.allowed_dm_users
-        elif is_active:
-            should_respond = True
-        elif self.user in message.mentions or self.config.name.lower() in message.content.lower():
-            should_respond = True
-        elif not self.config.only_when_called:
-            should_respond = True
-            
-        if should_respond:
-            await redis_manager.set_active_user(user_id, self.config.name, self.config.interaction_timeout)
-            await self._queue_message(message)
+            return True
+
+        if await redis_manager.is_user_active(message.author.id, self.config.name):
+            return True
+
+        if self.config.respond_to_mentions and self.user in message.mentions:
+            return True
+
+        if self.config.name.lower() in message.content.lower():
+            return True
+
+        return not self.config.only_when_called
 
     async def _queue_message(self, message: discord.Message):
         task = Task(id=None, type="message", payload={
@@ -353,7 +460,6 @@ class JenniferBot(discord.AutoShardedClient):
             "user_id": message.author.id, "user_name": message.author.display_name,
         }, user_id=message.author.id, created_at=time.time())
         await self.message_queue.put(task)
-        async with message.channel.typing(): pass
 
     async def _resolve_channel(
         self,
@@ -395,12 +501,38 @@ class JenniferBot(discord.AutoShardedClient):
         return None
 
     async def close(self):
+        if self._closing:
+            return
+        self._closing = True
         logger.info("Shutting down...")
-        if self._cleanup_task: self._cleanup_task.cancel()
-        if self._config_watcher_task: self._config_watcher_task.cancel()
-        for w in self._queue_workers: w.cancel()
+
+        background = [self._cleanup_task, self._config_watcher_task, *self._queue_workers]
+        background = [t for t in background if t is not None]
+        for t in background:
+            t.cancel()
         if self._periodic_updates.is_running():
-            self._periodic_updates.stop()
+            self._periodic_updates.cancel()
+        if background:
+            await asyncio.gather(*background, return_exceptions=True)
+
+        close_all_players()
+
+        try:
+            await redis_manager.close()
+        except Exception as e:
+            logger.error(f"Error closing Redis connection: {e}")
+
+        try:
+            from integrations.text_generation.openai_provider import close_all_clients
+            await close_all_clients()
+        except Exception as e:
+            logger.error(f"Error closing OpenAI clients: {e}")
+
+        try:
+            await health_monitor.stop()
+        except Exception as e:
+            logger.error(f"Error stopping health monitor: {e}")
+
         await super().close()
 
 

@@ -4,20 +4,36 @@ Organized by category: image, admin, session, voice, music.
 """
 
 import asyncio
+import importlib
 import logging
 import re
 import time
+from pathlib import Path
 
 import discord
 
 from core.config import JenniferConfig
+from core.history import history_manager
 from core.persistent_queue import PersistentQueue, Task
 from core.redis_client import redis_manager
+from utils.interactions import save_message_histories
+from utils.openclaw import (
+    change_openclaw_model,
+    delete_openclaw_agent,
+    get_client,
+    reset_openclaw_messages,
+    start_openclaw_new_session,
+)
+from utils.sanitization import contains_prohibited_minor_content
 
-from .music import get_player, music_players
+from .music import get_player, music_players, remove_player, resolve_play_query
 
 logger = logging.getLogger(__name__)
 
+PROHIBITED_REFUSAL = "I can't help with that."
+
+# Video --image paths must stay inside this directory.
+VIDEO_IMAGE_DIR = Path("data")
 
 # Task queues (initialized by bot)
 image_queue: PersistentQueue | None = None
@@ -55,6 +71,15 @@ async def _parse_video_prompt(command: str) -> tuple[str, str | None]:
     return prompt, image_path
 
 
+def _resolve_video_image_path(image_path: str) -> str | None:
+    """Return the resolved image path if it is a file inside VIDEO_IMAGE_DIR."""
+    base = VIDEO_IMAGE_DIR.resolve()
+    candidate = (base / image_path).resolve()
+    if not candidate.is_relative_to(base) or not candidate.is_file():
+        return None
+    return str(candidate)
+
+
 # ============================================================================
 # Permission Checks
 # ============================================================================
@@ -67,8 +92,8 @@ def is_super_user_or_moderator(message: discord.Message, config: JenniferConfig)
     if config.is_power_user(user_id):
         return True
 
-    # Discord moderators/admins
-    perms = message.author.guild_permissions
+    # Discord moderators/admins (only Members in a guild have guild_permissions)
+    perms = getattr(message.author, "guild_permissions", None)
     if perms and (
         perms.administrator
         or perms.manage_guild
@@ -78,6 +103,14 @@ def is_super_user_or_moderator(message: discord.Message, config: JenniferConfig)
         return True
 
     return False
+
+
+def _matches_command(command_lower: str, prefix: str) -> bool:
+    """Match a command prefix only on a whole word (``!stop`` but not ``!stopwatch``)."""
+    if not command_lower.startswith(prefix):
+        return False
+    rest = command_lower[len(prefix):]
+    return not rest or rest[0].isspace()
 
 
 def is_guild_admin_command(command: str) -> bool:
@@ -90,7 +123,8 @@ def is_guild_admin_command(command: str) -> bool:
         "!recreate agent",
         "!teamviewer",
     )
-    return any(command.lower().startswith(cmd) for cmd in admin_commands)
+    command_lower = command.lower()
+    return any(_matches_command(command_lower, cmd) for cmd in admin_commands)
 
 
 # ============================================================================
@@ -132,50 +166,9 @@ def extract_prefixed_command(
 # Command Router
 # ============================================================================
 
-async def handle_command(
-    message: discord.Message,
-    config: JenniferConfig,
-    user_message_histories: dict,
-    bot: discord.Client,
-    history_file_name: str,
-    parsed_command: str | None = None,
-) -> bool:
-    """
-    Route and handle bot commands.
-    
-    Returns True if command was handled, False otherwise.
-    """
-    bot_name = config.name
-    full_message = message.content
-    user_id = message.author.id
-
-    # Use pre-parsed command or extract
-    if parsed_command:
-        command = parsed_command.strip()
-    else:
-        command = extract_prefixed_command(full_message, bot_name, bot.user.id)
-        if not command:
-            return False
-
-    logger.info(f"Processing command: '{command}' from user {user_id}")
-    command_lower = command.lower()
-
-    # Update active user tracking
-    await redis_manager.set_active_user(user_id, bot_name, config.interaction_timeout)
-
-    # Guild channel admin command restriction
-    if (
-        message.channel.type != discord.ChannelType.private
-        and is_guild_admin_command(command_lower)
-        and not is_super_user_or_moderator(message, config)
-    ):
-        await message.channel.send(
-            "🔒 That command is admin-only in servers. Please DM me or ask a moderator."
-        )
-        return True
-
-    # Route to specific handler
-    handlers = [
+def _command_handlers() -> list[tuple[str, object]]:
+    """Return the (prefix, handler) routing table."""
+    return [
         ("!draw", handle_draw_command),
         ("!send", handle_draw_command),  # Alias
         ("!txt2vid", handle_txt2vid_command),
@@ -201,8 +194,65 @@ async def handle_command(
         ("!teamviewer", handle_teamviewer_command),
     ]
 
-    for prefix, handler in handlers:
-        if command_lower.startswith(prefix):
+
+def get_command_label(command: str) -> str:
+    """Map a command to its known prefix (bounded set, safe for metric labels)."""
+    command_lower = (command or "").strip().lower()
+    for prefix, _ in _command_handlers():
+        if _matches_command(command_lower, prefix):
+            return prefix
+    return "unknown"
+
+
+async def handle_command(
+    message: discord.Message,
+    config: JenniferConfig,
+    user_message_histories: dict,
+    bot: discord.Client,
+    history_file_name: str,
+    parsed_command: str | None = None,
+) -> bool:
+    """
+    Route and handle bot commands.
+    
+    Returns True if command was handled, False otherwise.
+    """
+    bot_name = config.name
+    full_message = message.content
+    user_id = message.author.id
+
+    # Use pre-parsed command or extract
+    if parsed_command:
+        command = parsed_command.strip()
+    else:
+        command = extract_prefixed_command(full_message, bot_name, bot.user.id)
+        if not command:
+            return False
+
+    if contains_prohibited_minor_content(command):
+        logger.warning(f"Refused prohibited command content from user {user_id}")
+        await message.channel.send(PROHIBITED_REFUSAL)
+        return True
+
+    logger.info(f"Processing command: '{command}' from user {user_id}")
+    command_lower = command.lower()
+
+    # Update active user tracking
+    await redis_manager.set_active_user(user_id, bot_name, config.interaction_timeout)
+
+    # Guild channel admin command restriction
+    if (
+        message.channel.type != discord.ChannelType.private
+        and is_guild_admin_command(command_lower)
+        and not is_super_user_or_moderator(message, config)
+    ):
+        await message.channel.send(
+            "🔒 That command is admin-only in servers. Please DM me or ask a moderator."
+        )
+        return True
+
+    for prefix, handler in _command_handlers():
+        if _matches_command(command_lower, prefix):
             try:
                 await handler(
                     message=message,
@@ -219,13 +269,59 @@ async def handle_command(
             return True
 
     # Unknown command
-    await message.channel.send(f"❓ Unknown command: `{command.split()[0]}`. Use `!help` for available commands.")
+    token = command.split()[0][:50].replace("`", "'")
+    await message.channel.send(f"❓ Unknown command: `{token}`. Use `!help` for available commands.")
     return True
 
 
 # ============================================================================
 # Image Commands
 # ============================================================================
+
+async def queue_image_request(
+    channel: discord.abc.Messageable,
+    author: discord.abc.User,
+    guild: discord.Guild | None,
+    command: str,
+) -> str | None:
+    """Validate and queue an image generation request.
+
+    Posts a placeholder message in ``channel`` that the image worker later edits.
+
+    Returns:
+        A user-facing error message, or None if the request was queued.
+    """
+    if contains_prohibited_minor_content(command):
+        logger.warning(f"Refused prohibited image prompt from user {author.id}")
+        return PROHIBITED_REFUSAL
+
+    if image_queue is None:
+        return "❌ Image generation is not ready yet. Please try again shortly."
+
+    if guild is not None and hasattr(channel, "permissions_for"):
+        if not channel.permissions_for(guild.me).attach_files:
+            return "❌ I don't have permission to attach files."
+
+    draw_msg = await channel.send("🎨 Hang on while I get that for you...")
+
+    task = Task(
+        id=None,
+        type="image",
+        payload={
+            "message_content": command,
+            "channel_id": channel.id,
+            "message_id": draw_msg.id,
+            "user_id": author.id,
+            "user_name": author.display_name,
+        },
+        user_id=author.id,
+        created_at=time.time(),
+    )
+
+    await image_queue.put(task)
+    logger.info(f"Image generation queued for user {author.id}")
+    return None
+
 
 async def handle_draw_command(
     message: discord.Message,
@@ -235,34 +331,14 @@ async def handle_draw_command(
     **kwargs
 ):
     """Handle !draw and !send commands."""
-
-    # Check permissions
-    if isinstance(message.channel, discord.TextChannel):
-        bot_member = message.guild.me
-        if not bot_member.guild_permissions.attach_files:
-            await message.channel.send("❌ I don't have permission to attach files.")
-            return
-
-    draw_msg = await message.channel.send("🎨 Hang on while I get that for you...")
-
-    # Create task for image queue
-    task = Task(
-        id=None,
-        type="image",
-        payload={
-            "message_content": command,  # Use the extracted command (not full message)
-            "channel_id": message.channel.id,
-            "message_id": draw_msg.id,
-            "original_message_id": message.id,  # Store original message ID
-            "user_id": message.author.id,
-            "user_name": message.author.display_name,
-        },
-        user_id=message.author.id,
-        created_at=time.time(),
+    error = await queue_image_request(
+        channel=message.channel,
+        author=message.author,
+        guild=message.guild,
+        command=command,
     )
-
-    await image_queue.put(task)
-    logger.info(f"Image generation queued for user {message.author.id}")
+    if error:
+        await message.channel.send(error)
 
 
 # ============================================================================
@@ -296,10 +372,21 @@ async def handle_txt2vid_command(
         )
         return
 
+    if contains_prohibited_minor_content(prompt):
+        await message.channel.send(PROHIBITED_REFUSAL)
+        return
+
+    if image_path:
+        image_path = _resolve_video_image_path(image_path)
+        if image_path is None:
+            await message.channel.send(
+                f"⚠️ `--image` must point to an existing file under `{VIDEO_IMAGE_DIR}/`."
+            )
+            return
+
     # Check permissions
-    if isinstance(message.channel, discord.TextChannel):
-        bot_member = message.guild.me
-        if not bot_member.guild_permissions.attach_files:
+    if message.guild is not None and hasattr(message.channel, "permissions_for"):
+        if not message.channel.permissions_for(message.guild.me).attach_files:
             await message.channel.send("❌ I don't have permission to attach files.")
             return
 
@@ -309,11 +396,12 @@ async def handle_txt2vid_command(
         config.video.zai_model if config.video.backend == "zai"
         else config.video.framepack_model
     )
+    safe_prompt = prompt[:50].replace("`", "'")
     vid_msg = await message.channel.send(
         f"🎬 Starting video generation...\n"
         f"   Backend: `{backend_info}`\n"
         f"   Model: `{model_info}`\n"
-        f"   Prompt: `{prompt[:50]}{'...' if len(prompt) > 50 else ''}`"
+        f"   Prompt: `{safe_prompt}{'...' if len(prompt) > 50 else ''}`"
     )
 
     # Create task for video queue
@@ -382,24 +470,32 @@ async def handle_load_model_command(
     load_msg = await message.channel.send(f"⏳ Loading model: `{model_name}`...")
 
     try:
-        from utils.image_gen import check_current_model
+        from integrations.image_generation import ComfyUIAdapter, create_adapter_from_config
+        from utils.image_gen import check_current_model, check_models, fetch_options
 
-        # Temporarily point config at the requested model so check_current_model
-        # will detect a mismatch and issue the backend switch request.
-        original_model = config.sd.model
+        available_models = await check_models(config)
+        if model_name not in available_models:
+            await load_msg.edit(
+                content=f"❌ Unknown model: `{model_name}`. Use `!check models` to list models."
+            )
+            return
+
+        # Work on a copy so in-flight image tasks never see a half-applied model change.
+        trial_config = config.model_copy(deep=True)
+        trial_config.sd.model = model_name
+        await check_current_model(trial_config, message, load_msg)
+
+        adapter = create_adapter_from_config(trial_config)
+        if not isinstance(adapter, ComfyUIAdapter):
+            current = adapter.parse_current_model(await fetch_options(trial_config))
+            if current is not None and model_name.lower() not in str(current).lower():
+                await load_msg.edit(
+                    content=f"❌ Failed to load model: `{model_name}` (backend reports `{current}`)"
+                )
+                return
+
         config.sd.model = model_name
-        try:
-            result = await check_current_model(config, message, load_msg)
-        finally:
-            # Always restore in case the switch fails partway through.
-            config.sd.model = original_model if result is None else model_name
-
-        if result:
-            config.sd.model = model_name
-            await load_msg.edit(content=f"✅ Model loaded: `{model_name}`")
-        else:
-            config.sd.model = original_model
-            await load_msg.edit(content=f"❌ Failed to load model: `{model_name}` (backend returned no result)")
+        await load_msg.edit(content=f"✅ Model loaded: `{model_name}`")
     except Exception as e:
         logger.exception(f"Error loading model: {e}")
         await load_msg.edit(content=f"❌ Failed to load model: {str(e)[:200]}")
@@ -411,7 +507,7 @@ async def handle_change_model_command(
     command: str,
     **kwargs
 ):
-    """Handle !change model command."""
+    """Handle !change model command (changes the caller's own agent model)."""
     if not is_super_user_or_moderator(message, config):
         await message.channel.send("🚫 Permission denied.")
         return
@@ -422,15 +518,11 @@ async def handle_change_model_command(
         return
 
     try:
-        from utils.openclaw import change_openclaw_model
-
         success = await change_openclaw_model(config, message.author.id, model_name)
 
         if success:
-            # Update config for this session
-            config.openclaw.model = model_name
             await message.channel.send(
-                f"✅ Model changed to `{model_name}`. Next message will use the new model."
+                f"✅ Your model changed to `{model_name}`. Your next message will use it."
             )
         else:
             await message.channel.send(f"❌ Failed to change model to `{model_name}`.")
@@ -444,7 +536,12 @@ async def handle_teamviewer_command(
     config: JenniferConfig,
     **kwargs
 ):
-    """Handle !teamviewer command."""
+    """Handle !teamviewer command (config power users only)."""
+    if not config.is_power_user(message.author.id):
+        logger.warning(f"Denied !teamviewer for non-power user {message.author.id}")
+        await message.channel.send("🚫 Permission denied.")
+        return
+
     try:
         from utils.teamviewer import teamviewer
         await teamviewer(config, message)
@@ -456,6 +553,20 @@ async def handle_teamviewer_command(
 # ============================================================================
 # Session Commands
 # ============================================================================
+
+async def _clear_user_history(
+    user_id: int,
+    user_message_histories: dict | None,
+    history_file_name: str | None,
+) -> None:
+    """Clear a user's conversation history from the legacy dict and the history DB."""
+    user_id_str = str(user_id)
+    if user_message_histories and user_id_str in user_message_histories:
+        user_message_histories[user_id_str] = []
+        if history_file_name:
+            await save_message_histories(history_file_name, user_message_histories)
+    await history_manager.clear_history(user_id_str)
+
 
 async def handle_new_session_command(
     message: discord.Message,
@@ -470,14 +581,7 @@ async def handle_new_session_command(
         return
 
     try:
-        from utils.interactions import save_message_histories
-        from utils.openclaw import start_openclaw_new_session
-
-        # Clear local history
-        user_id_str = str(message.author.id)
-        if user_id_str in user_message_histories:
-            user_message_histories[user_id_str] = []
-            await save_message_histories(history_file_name, user_message_histories)
+        await _clear_user_history(message.author.id, user_message_histories, history_file_name)
 
         # Reset OpenClaw session
         success = await start_openclaw_new_session(config, message.author.id)
@@ -507,24 +611,24 @@ async def handle_recreate_agent_command(
     load_msg = await message.channel.send("🔄 Recreating agent...")
 
     try:
-        from utils.interactions import save_message_histories
-        from utils.openclaw import delete_openclaw_agent
-
-        # Clear local history
-        user_id_str = str(message.author.id)
-        if user_id_str in user_message_histories:
-            user_message_histories[user_id_str] = []
-            await save_message_histories(history_file_name, user_message_histories)
+        await _clear_user_history(message.author.id, user_message_histories, history_file_name)
 
         # Delete and recreate OpenClaw agent
-        await delete_openclaw_agent(config, message.author.id, message.author.display_name)
+        deleted = await delete_openclaw_agent(
+            config, message.author.id, message.author.display_name
+        )
 
         # Clear verified cache so agent is recreated on next message
-        from utils.openclaw import get_client
         client = get_client(config)
         if client:
             agent_id = client.normalize_id(message.author.id)
             client._verified_agents.pop(agent_id, None)
+
+        if not deleted:
+            await load_msg.edit(
+                content="⚠️ History cleared, but the gateway agent could not be deleted."
+            )
+            return
 
         await load_msg.edit(content="✅ Agent recreated successfully. Send a message to start fresh.")
 
@@ -546,14 +650,7 @@ async def handle_reset_agent_command(
         return
 
     try:
-        from utils.interactions import save_message_histories
-        from utils.openclaw import reset_openclaw_messages
-
-        # Clear local history
-        user_id_str = str(message.author.id)
-        if user_id_str in user_message_histories:
-            user_message_histories[user_id_str] = []
-            await save_message_histories(history_file_name, user_message_histories)
+        await _clear_user_history(message.author.id, user_message_histories, history_file_name)
 
         # Reset OpenClaw messages
         await reset_openclaw_messages(config, message.author.id)
@@ -574,30 +671,42 @@ async def handle_join_vc_command(
     **kwargs
 ):
     """Handle !join_vc command."""
-    if not message.author.voice:
+    if not message.guild:
+        await message.channel.send("❌ This command only works in servers.")
+        return
+
+    voice_state = getattr(message.author, "voice", None)
+    if not voice_state:
         await message.channel.send("⚠️ You must be in a voice channel to use this command.")
         return
 
     try:
-        # Import voice handler
-        from utils.voice_recv_class import VoiceRecvClient
-
-        channel = message.author.voice.channel
+        channel = voice_state.channel
 
         # Check permissions before joining
-        bot_member = message.guild.me
-        if not bot_member.guild_permissions.connect:
+        perms = channel.permissions_for(message.guild.me)
+        if not perms.connect:
             await message.channel.send("❌ I don't have permission to join voice channels.")
             return
-        if not bot_member.guild_permissions.speak:
+        if not perms.speak:
             await message.channel.send("❌ I don't have permission to speak in voice channels.")
             return
 
+        # The voice module pulls in torch/silero and downloads NLTK data at import time.
+        voice_module = await asyncio.to_thread(
+            importlib.import_module, "utils.voice_recv_class"
+        )
+        voice_client_cls = voice_module.VoiceRecvClient
+
         # Pass config to VoiceRecvClient
         vc = await channel.connect(
-            cls=lambda *args, **kwargs: VoiceRecvClient(config, *args, **kwargs)
+            cls=lambda *args, **kwargs: voice_client_cls(config, *args, **kwargs)
         )
         vc.handle_audio_processing(message)
+
+        player = music_players.get(message.guild.id)
+        if player is not None:
+            player.voice_client = vc
 
         await message.add_reaction("👍")
         logger.info(f"Joined voice channel: {channel.name}")
@@ -619,11 +728,9 @@ async def handle_leave_vc_command(
         return
 
     try:
+        # Close the player first so its playback callback doesn't try to continue.
+        remove_player(message.guild.id)
         await message.guild.voice_client.disconnect()
-
-        # Clean up music player if exists
-        if message.guild.id in music_players:
-            del music_players[message.guild.id]
 
         await message.channel.send("👋 Left voice channel.")
         await message.add_reaction("👋")
@@ -647,14 +754,20 @@ async def handle_play_command(
         await message.channel.send("❌ This command only works in servers.")
         return
 
-    if not message.author.voice:
+    if not getattr(message.author, "voice", None):
         await message.channel.send("⚠️ You must be in a voice channel to use this command.")
         return
 
-    # Extract URL
-    url = command[5:].strip()  # After "!play"
-    if not url:
+    # Extract URL or search terms
+    query = command[5:].strip()  # After "!play"
+    if not query:
         await message.channel.send("⚠️ Please provide a URL to play.")
+        return
+
+    try:
+        source = await resolve_play_query(query)
+    except ValueError as e:
+        await message.channel.send(f"⚠️ {e}")
         return
 
     try:
@@ -662,17 +775,19 @@ async def handle_play_command(
         player = get_player(message.guild.id, message.channel, bot)
 
         # Join channel if not already in one
-        channel = message.author.voice.channel
-        if not player.voice_client or not player.voice_client.is_connected():
-            await player.join(channel)
+        if not player.is_connected():
+            await player.join(message.author.voice.channel)
 
         # Add to queue
-        await player.enqueue(url)
+        await player.enqueue(source, display=query)
 
-        if not player.is_playing():
-            await player.play_next()
+        if player.is_busy():
+            queued = player.get_queue_list()[-1]
+            if "://" in queued:
+                queued = f"<{queued}>"
+            await message.channel.send(f"🎵 Added to queue: {queued}")
         else:
-            await message.channel.send(f"🎵 Added to queue: {url}")
+            await player.play_next()
 
     except Exception as e:
         logger.exception(f"Error in play command: {e}")
@@ -751,7 +866,8 @@ async def handle_now_playing_command(
         await message.channel.send("ℹ️ Nothing is currently playing.")
         return
 
-    await message.channel.send(f"🎵 Now playing: **{player.now_playing}**")
+    title = discord.utils.escape_markdown(player.now_playing)
+    await message.channel.send(f"🎵 Now playing: **{title}**")
 
 
 async def handle_queue_command(
@@ -772,7 +888,7 @@ async def handle_queue_command(
         await message.channel.send("📭 The queue is empty.")
         return
 
-    queue_text = "\n".join(f"{i+1}. {url}" for i, url in enumerate(queue_list[:10]))
+    queue_text = "\n".join(f"{i+1}. {item}" for i, item in enumerate(queue_list[:10]))
     if len(queue_list) > 10:
         queue_text += f"\n... and {len(queue_list) - 10} more"
 
@@ -809,13 +925,10 @@ async def handle_resume_command(
 # Utility Commands
 # ============================================================================
 
-async def handle_status_command(
-    message: discord.Message,
-    config: JenniferConfig,
-    bot: discord.Client,
-    **kwargs
-):
-    """Handle !status command - shows system health."""
+async def build_status_embed(config: JenniferConfig, bot: discord.Client) -> discord.Embed:
+    """Run backend health checks and build the system status embed."""
+    import aiohttp
+
     from utils.ssl_config import SSLConfigManager
 
     embed = discord.Embed(
@@ -826,7 +939,6 @@ async def handle_status_command(
 
     # Check OpenClaw
     try:
-        import aiohttp
         ssl_context = SSLConfigManager.get_ssl_context(config.openclaw.gateway)
         async with aiohttp.ClientSession() as s, s.get(
             f"{config.openclaw.gateway}/health",
@@ -841,7 +953,6 @@ async def handle_status_command(
 
     # Check LocalAI
     try:
-        import aiohttp
         ssl_context = SSLConfigManager.get_ssl_context(config.openclaw.model_endpoint)
         async with aiohttp.ClientSession() as s, s.get(
             f"{config.openclaw.model_endpoint}/models",
@@ -861,23 +972,16 @@ async def handle_status_command(
 
     # Check Image Generation Backend
     try:
-        import aiohttp
-
         from integrations.image_generation import (
             create_adapter_from_config,
             get_backend_display_name,
         )
 
-        # Create a config dict for the adapter
-        config_dict = {
-            "SDBackend": config.sd.backend,
-            "SDURL": config.sd.url,
-        }
-        adapter = create_adapter_from_config(config_dict)
+        adapter = create_adapter_from_config(config)
         backend_name = get_backend_display_name(config.sd.backend)
 
         # Use adapter's health check endpoint
-        ssl_context = SSLConfigManager.get_ssl_context(config.sd.url)
+        ssl_context = SSLConfigManager.get_ssl_context(adapter.get_base_url())
         async with aiohttp.ClientSession() as s:
             # Use the appropriate endpoint for each backend
             health_url = adapter.get_options_endpoint()
@@ -903,7 +1007,7 @@ async def handle_status_command(
             backend = config.video.backend.upper()
             video_status = f"🟢 {backend}"
         else:
-            video_status = f"🟠 {video_health.get('error', 'Unavailable')[:30]}"
+            video_status = f"🟠 {str(video_health.get('error') or 'Unavailable')[:30]}"
     except Exception as e:
         video_status = f"🔴 {str(e)[:30]}"
 
@@ -934,228 +1038,18 @@ async def handle_status_command(
         inline=False
     )
 
+    return embed
+
+
+async def handle_status_command(
+    message: discord.Message,
+    config: JenniferConfig,
+    bot: discord.Client,
+    **kwargs
+):
+    """Handle !status command - shows system health."""
+    embed = await build_status_embed(config, bot)
     await message.channel.send(embed=embed)
-
-
-# =============================================================================
-# Message Processing
-# =============================================================================
-
-async def check_legacy_keywords(
-    message: discord.Message,
-    config: JenniferConfig,
-    user_message_histories: dict,
-    bot: discord.Client,
-    history_file_name: str,
-) -> bool:
-    """
-    Check for legacy keywords in normal chat messages.
-    Maintains parity with Lauren and Yennifer keyword-based commands.
-    """
-    content_lower = message.content.lower()
-    is_admin = is_super_user_or_moderator(message, config)
-
-    # Map keywords to prefixed commands
-    if "draw" in content_lower or "send" in content_lower:
-        # Avoid false positives for "send" in common conversation
-        if "send" in content_lower and not any(kw in content_lower for kw in ["draw", "pic", "image", "photo"]):
-            # Only trigger 'send' if it looks like an image request
-            if not content_lower.startswith("send"):
-                return False
-
-        # Extract everything after 'draw' or 'send' as the prompt
-        match = re.search(r"(?:draw|send)\s+(.*)", content_lower)
-        prompt = match.group(1) if match else content_lower
-        await handle_draw_command(message, config, f"!draw {prompt}", "!draw",
-                                 user_message_histories=user_message_histories, bot=bot,
-                                 history_file_name=history_file_name)
-        return True
-
-    elif "check models" in content_lower:
-        if message.channel.type == discord.ChannelType.private or is_admin:
-            await handle_check_models_command(message, config)
-        else:
-            await message.channel.send("🔒 I'm sorry, I cannot run that here (admin only).")
-        return True
-
-    elif "load model" in content_lower:
-        if message.channel.type == discord.ChannelType.private or is_admin:
-            # Extract model name
-            model_name = message.content[10:].strip()
-            await handle_load_model_command(message, config, f"!load model {model_name}")
-        else:
-            await message.channel.send("🔒 I'm sorry, I cannot run that here (admin only).")
-        return True
-
-    elif "join_vc" in content_lower or "join-vc" in content_lower:
-        await handle_join_vc_command(message, config)
-        return True
-
-    elif "leave_vc" in content_lower or "leave-vc" in content_lower:
-        await handle_leave_vc_command(message)
-        return True
-
-    return False
-
-
-async def handle_messages(
-    message: discord.Message,
-    config: JenniferConfig,
-    user_message_histories: dict,
-    history_file_name: str,
-    bot: discord.Client,
-):
-    """
-    Handle incoming messages and determine if bot should respond.
-    
-    This is the main entry point for message processing from on_message events.
-    It filters messages, handles commands, and queues regular messages for processing.
-    """
-    ignored_users = config.ignored_users
-    ignored_words = config.ignored_words
-    respond_to_mentions = config.respond_to_mentions
-    interaction_timeout = config.interaction_timeout
-
-    try:
-        logger.info(f"Received message from {message.author} in channel {message.channel}")
-        logger.debug(f"Message content: {message.content}")
-
-        # Check channel is allowed (for non-DM, non-thread channels)
-        if not isinstance(message.channel, (discord.Thread, discord.DMChannel)):
-            if message.channel.id not in config.allowed_channels:
-                logger.info("Message not in an allowed channel. Ignoring.")
-                return
-
-        # Check ignored users
-        if message.author.id in ignored_users:
-            logger.info(f"Message author {message.author.id} is ignored")
-            return
-
-        # Check ignored words
-        if any(word.lower() in message.content.lower() for word in ignored_words):
-            logger.info("Message contains ignored words. Ignoring.")
-            return
-
-        stripped_message = message.content.strip()
-        bot_name = config.name
-
-        # Extract and handle commands
-        parsed_command = extract_prefixed_command(stripped_message, bot_name, bot.user.id)
-        if parsed_command:
-            await handle_command(
-                message=message,
-                config=config,
-                user_message_histories=user_message_histories,
-                bot=bot,
-                history_file_name=history_file_name,
-                parsed_command=parsed_command,
-            )
-            logger.info("Message is a command. Ignoring for regular processing.")
-            return
-
-        # FALLBACK: Check for legacy keywords (Lauren/Yennifer compatibility)
-        if await check_legacy_keywords(
-            message=message,
-            config=config,
-            user_message_histories=user_message_histories,
-            bot=bot,
-            history_file_name=history_file_name
-        ):
-            logger.info("Handled legacy keyword command")
-            return
-
-        # Handle DMs with allowed responses
-        if message.channel.type == discord.ChannelType.private:
-            if config.allow_dm_responses or message.author.id in config.allowed_dm_users:
-                logger.info("Responding to DM")
-                async with message.channel.typing():
-                    await _queue_message_task(
-                        message, config, user_message_histories, history_file_name
-                    )
-                return
-            else:
-                await message.channel.send("I cannot talk here. Please try a regular channel.")
-                logger.info("DM responses disabled, ignoring.")
-                return
-
-        # Check active user timeout via Redis
-        is_active = await redis_manager.is_user_active(message.author.id, bot_name)
-        if is_active:
-            logger.info(f"Continuing interaction with active user {message.author.name}")
-            async with message.channel.typing():
-                await redis_manager.set_active_user(message.author.id, bot_name, interaction_timeout)
-                await _queue_message_task(
-                    message, config, user_message_histories, history_file_name
-                )
-            return
-
-        # Handle mentions and replies
-        if respond_to_mentions and (bot.user in message.mentions or
-                                     (message.reference and message.reference.message_id)):
-            # Check if reply is to the bot
-            if message.reference and message.reference.message_id:
-                try:
-                    referenced = await message.channel.fetch_message(message.reference.message_id)
-                    if referenced.author.id != bot.user.id:
-                        logger.info("Ignoring reply to another user")
-                        return
-                except discord.NotFound:
-                    logger.warning("Referenced message not found")
-                    return
-
-            logger.info(f"Processing mention/reply from {message.author.name}")
-            async with message.channel.typing():
-                await redis_manager.set_active_user(message.author.id, bot_name, interaction_timeout)
-                await _queue_message_task(
-                    message, config, user_message_histories, history_file_name
-                )
-            return
-
-        # Only enforce OnlyWhenCalled if user is NOT active
-        if config.only_when_called and bot_name.lower() not in message.content.lower():
-            logger.info("Message does not contain bot name and user is not active. Ignoring.")
-            return
-
-        # Process the message (OnlyWhenCalled is False or bot name was mentioned)
-        logger.info(f"Processing message: {message.content[:50]}...")
-        async with message.channel.typing():
-            await redis_manager.set_active_user(message.author.id, bot_name, interaction_timeout)
-            await _queue_message_task(
-                message, config, user_message_histories, history_file_name
-            )
-
-    except Exception as e:
-        logger.exception(f"Error handling message: {e}")
-
-
-async def _queue_message_task(
-    message: discord.Message,
-    config: JenniferConfig,
-    user_message_histories: dict,
-    history_file_name: str,
-):
-    """Helper to queue a message processing task."""
-    if message_queue is None:
-        logger.error("Message queue not initialized")
-        return
-
-    task = Task(
-        id=None,
-        type="message",
-        payload={
-            "message_content": message.content,
-            "channel_id": message.channel.id,
-            "message_id": message.id,
-            "user_id": message.author.id,
-            "user_name": message.author.display_name,
-            "history_file_name": history_file_name,
-        },
-        user_id=message.author.id,
-        created_at=time.time(),
-    )
-
-    await message_queue.put(task)
-    logger.debug(f"Message task queued for user {message.author.id}")
 
 
 async def handle_help_command(
@@ -1165,7 +1059,6 @@ async def handle_help_command(
 ):
     """Handle !help command."""
     is_admin = is_super_user_or_moderator(message, config)
-    is_dm = message.channel.type == discord.ChannelType.private
 
     embed = discord.Embed(
         title=f"🆘 {config.name} Commands",
@@ -1184,7 +1077,7 @@ async def handle_help_command(
 
     # Music commands
     music = [
-        "`!play <url>` - Play music from URL",
+        "`!play <url or search>` - Play music",
         "`!skip` - Skip current song",
         "`!stop` - Stop and clear queue",
         "`!pause` / `!resume` - Playback control",
@@ -1194,18 +1087,18 @@ async def handle_help_command(
     ]
     embed.add_field(name="🎵 Music", value="\n".join(music), inline=False)
 
-    # Session commands (DM or admin)
-    if is_dm or is_admin:
+    # Session commands (moderators and power users)
+    if is_admin:
         session = [
             "`!new session` - Start fresh conversation",
             "`!reset agent` - Clear message history",
             "`!recreate agent` - Full agent rebuild",
-            "`!change model <name>` - Switch LLM model",
+            "`!change model <name>` - Switch your LLM model",
         ]
         embed.add_field(name="🔄 Session", value="\n".join(session), inline=False)
 
-    # Admin commands
-    if is_admin:
+    # Admin commands (config power users)
+    if config.is_power_user(message.author.id):
         admin = [
             "`!check models` - List available SD models",
             "`!load model <name>` - Load SD model",

@@ -3,6 +3,7 @@ OpenTelemetry-based Tracing System for Jennifer Bot.
 Provides comprehensive tracing and observability for all bot operations.
 """
 
+import contextvars
 import functools
 import inspect
 import logging
@@ -64,14 +65,44 @@ class Tracer:
     def __init__(self, service_name: str = "jennifer"):
         self.service_name = service_name
         self._otel_tracer = otel_tracer
-        # Stack of active OTel spans to handle parent/child relationships without explicit IDs
-        self._span_stack: list[trace.Span] = []
+        # Active spans keyed by hex span id; safe to share across concurrent tasks
+        self._spans: dict[str, trace.Span] = {}
+        # Spans started by the current task, most recent last (for implicit targets)
+        self._task_spans: contextvars.ContextVar[tuple[str, ...]] = contextvars.ContextVar(
+            "jennifer_task_spans", default=()
+        )
+        # Root trace id -> span ids started under it
+        self._trace_spans: dict[str, list[str]] = {}
+
+    @staticmethod
+    def _span_hex(span: trace.Span) -> str:
+        return format(span.get_span_context().span_id, '016x')
+
+    def _register(self, span: trace.Span) -> str:
+        span_id = self._span_hex(span)
+        self._spans[span_id] = span
+        self._task_spans.set(self._task_spans.get() + (span_id,))
+        return span_id
+
+    def _current_span_id(self) -> str | None:
+        for span_id in reversed(self._task_spans.get()):
+            if span_id in self._spans:
+                return span_id
+        return None
+
+    def _resolve(self, span_id: str | None) -> trace.Span | None:
+        if span_id is None:
+            span_id = self._current_span_id()
+        if span_id is None:
+            return None
+        return self._spans.get(span_id)
 
     def start_trace(self, name: str, attributes: dict | None = None) -> str:
         """Start a new trace (root span)."""
         span = self._otel_tracer.start_span(name, attributes=attributes)
-        self._span_stack.append(span)
+        span_id = self._register(span)
         trace_id = format(span.get_span_context().trace_id, '032x')
+        self._trace_spans.setdefault(trace_id, []).append(span_id)
         logger.info(f"[TRACE:{trace_id[:8]}] Started trace: {name}")
         return trace_id
 
@@ -79,26 +110,41 @@ class Tracer:
                    trace_id: str | None = None,
                    parent_id: str | None = None,
                    attributes: dict | None = None) -> str:
-        """Start a new span. OpenTelemetry handles parent/child via context."""
-        # Add service name as an attribute for filtering
-        attrs = attributes or {}
+        """Start a new span, parented to ``parent_id`` when it is still active."""
+        attrs = dict(attributes or {})
         attrs["service.name"] = service
 
-        span = self._otel_tracer.start_span(name, attributes=attrs)
-        self._span_stack.append(span)
+        context = None
+        parent = self._spans.get(parent_id) if parent_id else None
+        if parent is not None:
+            context = trace.set_span_in_context(parent)
 
-        span_id = format(span.get_span_context().span_id, '016x')
+        span = self._otel_tracer.start_span(name, context=context, attributes=attrs)
+        span_id = self._register(span)
+        if trace_id:
+            self._trace_spans.setdefault(trace_id, []).append(span_id)
+
         logger.debug(f"[SPAN:{span_id[:8]}] Started: {name} ({service})")
         return span_id
 
     def end_span(self, span_id: str | None = None,
                  status: SpanStatus = SpanStatus.SUCCESS,
                  error: str | None = None):
-        """End a span."""
-        if not self._span_stack:
-            return
+        """End the span identified by ``span_id``.
 
-        span = self._span_stack.pop()
+        If ``span_id`` is None, the most recent span started by the current
+        task is ended. Unknown or already-ended ids are ignored.
+        """
+        if span_id is None:
+            span_id = self._current_span_id()
+        if span_id is None:
+            return
+        task_spans = self._task_spans.get()
+        if span_id in task_spans:
+            self._task_spans.set(tuple(s for s in task_spans if s != span_id))
+        span = self._spans.pop(span_id, None)
+        if span is None:
+            return
 
         if status == SpanStatus.ERROR:
             span.set_status(Status(StatusCode.ERROR, description=error or "Unknown error"))
@@ -108,24 +154,33 @@ class Tracer:
             span.set_status(Status(StatusCode.OK))
 
         span.end()
-        span_id_val = format(span.get_span_context().span_id, '016x')
-        logger.debug(f"[SPAN:{span_id_val[:8]}] Ended: {span.name} ({status.value})")
+        logger.debug(f"[SPAN:{span_id[:8]}] Ended: {span.name} ({status.value})")
 
     def end_trace(self, trace_id: str | None = None):
-        """End all remaining spans in the trace."""
-        while self._span_stack:
-            self.end_span()
+        """End remaining spans of a trace (or all spans started by this task)."""
+        if trace_id is not None:
+            span_ids = self._trace_spans.pop(trace_id, [])
+        else:
+            span_ids = list(self._task_spans.get())
+            for tid, ids in list(self._trace_spans.items()):
+                if any(sid in span_ids for sid in ids):
+                    self._trace_spans.pop(tid, None)
+                    span_ids.extend(ids)
+        for span_id in reversed(span_ids):
+            self.end_span(span_id)
 
     def add_event(self, name: str, attributes: dict | None = None,
                   span_id: str | None = None):
-        """Add an event to the current span."""
-        if self._span_stack:
-            self._span_stack[-1].add_event(name, attributes=attributes or {})
+        """Add an event to the given span, or the current task's latest span."""
+        span = self._resolve(span_id)
+        if span is not None:
+            span.add_event(name, attributes=attributes or {})
 
     def add_attribute(self, key: str, value: Any, span_id: str | None = None):
-        """Add an attribute to the current span."""
-        if self._span_stack:
-            self._span_stack[-1].set_attribute(key, value)
+        """Add an attribute to the given span, or the current task's latest span."""
+        span = self._resolve(span_id)
+        if span is not None:
+            span.set_attribute(key, value)
 
     def trace_method(self, service: str, name: str | None = None):
         """Decorator to trace a method."""

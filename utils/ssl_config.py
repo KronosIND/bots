@@ -3,12 +3,19 @@ SSL/TLS configuration manager for local vs remote services.
 Automatically disables SSL verification for local/private networks.
 """
 
+import functools
+import ipaddress
 import logging
 import os
 import ssl
 from urllib.parse import urlparse
 
 logger = logging.getLogger(__name__)
+
+
+@functools.lru_cache(maxsize=1)
+def _default_ssl_context() -> ssl.SSLContext:
+    return ssl.create_default_context()
 
 
 class SSLConfigManager:
@@ -20,18 +27,16 @@ class SSLConfigManager:
     """
 
     # Local hostnames that never need SSL
-    LOCAL_HOSTS = {'localhost', '127.0.0.1', '::1'}
+    LOCAL_HOSTS = {'localhost', 'localhost.localdomain'}
 
-    # Private IP ranges (RFC 1918)
-    PRIVATE_PREFIXES = (
-        '192.168.', '10.', '172.16.', '172.17.', '172.18.',
-        '172.19.', '172.20.', '172.21.', '172.22.', '172.23.',
-        '172.24.', '172.25.', '172.26.', '172.27.', '172.28.',
-        '172.29.', '172.30.', '172.31.'
-    )
+    # Tailscale CGNAT range used for tailnet node addresses
+    TAILSCALE_NETWORK = ipaddress.ip_network('100.64.0.0/10')
 
-    # Common Tailscale/Tailnet domains
-    TAILSCALE_DOMAINS = ('.tailscale.net', '.ts.net', '.tail')
+    # Tailscale/Tailnet domain suffixes (matched against the end of the hostname)
+    TAILSCALE_DOMAINS = ('.tailscale.net', '.ts.net')
+
+    # Plain-text schemes that never use TLS
+    PLAINTEXT_SCHEMES = ('http', 'ws')
 
     @classmethod
     def should_verify_ssl(cls, url: str) -> bool:
@@ -60,9 +65,9 @@ class SSLConfigManager:
         hostname = parsed.hostname or ''
         scheme = parsed.scheme or 'http'
 
-        # HTTP connections don't use SSL
-        if scheme == 'http':
-            logger.debug(f"SSL disabled for HTTP endpoint: {url}")
+        # Plain-text connections don't use SSL
+        if scheme in cls.PLAINTEXT_SCHEMES:
+            logger.debug(f"SSL disabled for plain-text endpoint: {url}")
             return False
 
         # HTTPS connections - check if private
@@ -80,21 +85,24 @@ class SSLConfigManager:
         if not hostname:
             return True
 
-        hostname_lower = hostname.lower()
+        hostname_lower = hostname.lower().rstrip('.')
 
         # Check local hosts
         if hostname_lower in cls.LOCAL_HOSTS:
             return True
 
-        # Check private IP prefixes
-        if hostname_lower.startswith(cls.PRIVATE_PREFIXES):
-            return True
+        # Literal IP addresses: only loopback, RFC 1918/ULA, link-local and tailnet ranges
+        try:
+            ip = ipaddress.ip_address(hostname_lower.strip('[]'))
+        except ValueError:
+            ip = None
+        if ip is not None:
+            if ip.is_loopback or ip.is_private or ip.is_link_local:
+                return True
+            return ip.version == 4 and ip in cls.TAILSCALE_NETWORK
 
-        # Check Tailscale domains
-        if any(domain in hostname_lower for domain in cls.TAILSCALE_DOMAINS):
-            return True
-
-        return False
+        # Tailscale MagicDNS names (suffix match only, never substring)
+        return hostname_lower.endswith(cls.TAILSCALE_DOMAINS)
 
     @classmethod
     def get_ssl_context(cls, url: str) -> ssl.SSLContext | bool:
@@ -108,7 +116,7 @@ class SSLConfigManager:
             SSLContext for verification, or False to disable verification
         """
         if cls.should_verify_ssl(url):
-            return ssl.create_default_context()
+            return _default_ssl_context()
         return False
 
     @classmethod
