@@ -32,6 +32,11 @@ jobs:
         python-version: ${{ matrix.python-version }}
         cache: 'pip'
 
+    - name: Install system packages for pocketsphinx
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y swig libpocketsphinx-dev
+
     - name: Install dependencies
       run: |
         python -m pip install --upgrade pip
