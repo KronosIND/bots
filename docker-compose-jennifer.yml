@@ -427,7 +427,10 @@ services:
       - PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True,max_split_size_mb:512
       # Enable CORS for the Sorceress clone dev server origin so the browser app can call the API.
       # --use-pytorch-cross-attention: RTX 5080 (Blackwell SM 12.0) has no xformers/flash-attn kernel.
-      - CLI_ARGS=--enable-cors-header http://localhost:8100 --use-pytorch-cross-attention
+      # --fp16-text-enc: a SageAttention monkey-patch (sm120) asserts fp16/bf16, but the CLIP text
+      #   encoder otherwise runs fp32 and crashes every txt2img (AssertionError in sageattn). Forcing
+      #   the text encoder to fp16 keeps SageAttention working and unblocks SD1.5/SDXL generation.
+      - CLI_ARGS=--enable-cors-header http://localhost:8100 --use-pytorch-cross-attention --fp16-text-enc
     ports:
       - "8188:8188"
     volumes:
