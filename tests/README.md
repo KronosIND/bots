@@ -8,24 +8,34 @@ This directory contains the complete test suite for the Jennifer Discord bot.
 tests/
 ├── __init__.py              # Test package initialization
 ├── conftest.py              # Shared pytest fixtures and configuration
-├── pytest.ini               # pytest configuration
 ├── README.md                # This file
 ├── fixtures/                # Test fixtures and mocks
 │   ├── __init__.py
 │   ├── discord_mocks.py     # Discord.py mock objects
 │   └── config_fixtures.py   # Configuration fixtures
 ├── unit/                    # Unit tests
-│   ├── core/               # Core module tests
+│   ├── core/                # Core module tests
 │   │   ├── test_config.py
 │   │   ├── test_logging_config.py
 │   │   └── test_persistent_queue.py
-│   ├── utils/              # Utility tests
-│   │   └── test_model_router.py
-│   └── bot/                # Bot tests
+│   ├── integrations/        # Backend & provider tests
+│   │   ├── test_openai_provider.py
+│   │   └── image_generation/
+│   │       └── test_adapters.py
+│   ├── utils/               # Utility tests
+│   │   ├── test_model_router.py
+│   │   ├── test_openclaw.py
+│   │   ├── test_rate_limiter.py
+│   │   └── test_video_gen.py
+│   └── bot/                 # Bot tests
 │       └── test_handlers.py
-└── integration/            # Integration tests
-    └── (integration tests)
+└── integration/             # Integration tests
+    ├── test_config_integration.py
+    ├── test_image_generation_workflow.py
+    └── test_queue_integration.py
 ```
+
+(`pytest.ini` lives at the `jennifer/` repository root.)
 
 ## Running Tests
 
