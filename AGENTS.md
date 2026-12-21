@@ -157,8 +157,13 @@ docker compose -f docker-compose-jennifer.yml down
 - **Graceful Shutdown**: Idempotent `close()` cancels workers, closes music players, closes Redis, closes shared OpenAI clients, and stops the health server.
 
 ### Persistent Queues (`core/persistent_queue.py`)
-- Tasks left in `processing` after a crash or restart are automatically reset to `pending` during `initialize()`.
-- Failed tasks re-queue via `loop.call_later(...)` so backoff delays do not block the worker.
+- The SQLite file is the source of truth, so the bot and the standalone workers (`worker.py`, `jennifer-worker-*` services) share `data/*_queue.db`. `get()` claims the oldest available task atomically (`BEGIN IMMEDIATE`), so each task goes to exactly one process; idle consumers wake on a local `put()` or poll the file (`poll_interval`).
+- Claimed tasks carry a lease that the owning process renews. Only expired leases (owner crashed or stopped) are reset to `pending`, at `initialize()` and periodically in `get()`; a starting process does not take work another live process is running.
+- Failed tasks are retried by setting `available_at` (capped exponential backoff), so backoff never blocks a worker.
+
+### Standalone Workers (`worker.py`)
+- `JenniferBot(config, worker_mode="image"|"video"|"message")` plus `await bot.login(token)` authenticates over HTTP only (no gateway session, so no events), and `setup_hook` prepares just the queues, history and Redis. Health (8080) and metrics (9090) stay with the main bot, since the workers use host networking.
+- `run_standalone_worker()` refuses to run before login; `run_worker()` always closes the client.
 
 ### Health Checks (`core/health.py`)
 - HTTP `GET http://localhost:8080/health` returns **200** when Discord is ready and **503** (`"unhealthy"`) while disconnected.

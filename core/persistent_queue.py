@@ -1,15 +1,48 @@
 """
 Persistent queue implementation using SQLite.
-Survives container restarts without losing pending tasks.
+
+The SQLite database is the single source of truth, so a task queued by one
+process (the bot) is visible to every other process that opens the same file
+(the standalone workers started by ``worker.py``).  Survives container
+restarts without losing pending tasks.
+
+Delivery model:
+
+* ``put()`` inserts a ``pending`` row and wakes any waiter in this process.
+* ``get()`` atomically claims the oldest available ``pending`` row inside a
+  ``BEGIN IMMEDIATE`` transaction, so two processes can never claim the same
+  task.  When nothing is available it waits for a local wake-up or polls the
+  database, which is how tasks queued by another process are picked up.
+* A claimed task carries a lease (owner + expiry).  The owning process renews
+  the lease while it holds the task.  Only tasks whose lease has expired (the
+  owner crashed or was stopped) are returned to ``pending``, so a starting
+  process no longer steals work that another live process is running.
 """
 
 import asyncio
+import contextlib
 import json
+import logging
+import os
+import socket
+import sqlite3
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
 import aiosqlite
+
+logger = logging.getLogger(__name__)
+
+_TASK_COLUMNS = "id, type, payload, user_id, created_at, status, retries"
+
+# Columns added after the original schema; created on initialize() if missing.
+_EXTRA_COLUMNS = {
+    "available_at": "REAL NOT NULL DEFAULT 0",
+    "lease_owner": "TEXT",
+    "lease_until": "REAL",
+}
 
 
 @dataclass
@@ -35,7 +68,7 @@ class Task:
         }
 
     @classmethod
-    def from_row(cls, row: aiosqlite.Row) -> "Task":
+    def from_row(cls, row) -> "Task":
         return cls(
             id=row[0],
             type=row[1],
@@ -47,208 +80,348 @@ class Task:
         )
 
 
+def _new_owner_id() -> str:
+    return f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
+
+
 class PersistentQueue:
     """
-    Async queue with SQLite persistence.
-    Uses in-memory queue for speed, backs up to SQLite for durability.
+    Async, multi-process task queue backed by SQLite.
+
+    Any number of processes may open the same ``db_path``; each task is
+    delivered to exactly one consumer at a time.
     """
 
     def __init__(self, db_path: str = "/app/data/queue.db", max_retries: int = 3,
-                 max_backoff_seconds: int = 60):
+                 max_backoff_seconds: int = 60, poll_interval: float = 1.0,
+                 lease_seconds: float = 120.0):
         self.db_path = Path(db_path)
         self.max_retries = max_retries
         self.max_backoff_seconds = max_backoff_seconds
-        self._memory_queue: asyncio.Queue[Task] = asyncio.Queue()
-        self._lock = asyncio.Lock()
+        self.poll_interval = poll_interval
+        self.lease_seconds = lease_seconds
+        self.owner_id = _new_owner_id()
+        self._wakeup = asyncio.Event()
         self._initialized = False
-        self._worker_task: asyncio.Task | None = None
+        self._init_lock = asyncio.Lock()
+        self._held: set[int] = set()
+        self._heartbeat_task: asyncio.Task | None = None
+        self._last_reclaim = 0.0
         self._shutdown = False
 
+    # ------------------------------------------------------------------
+    # Setup
+    # ------------------------------------------------------------------
+
+    def _connect(self, **kwargs) -> aiosqlite.Connection:
+        # Generous busy timeout: several processes share the file.
+        return aiosqlite.connect(self.db_path, timeout=30.0, **kwargs)
+
     async def initialize(self):
-        """Initialize database and recover pending tasks."""
+        """Initialize the database and return expired claims to pending."""
         if self._initialized:
             return
+        async with self._init_lock:
+            if self._initialized:
+                return
 
-        # Ensure directory exists
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
 
-        async with aiosqlite.connect(self.db_path) as db:
-            # Performance & Concurrency optimizations
-            await db.execute("PRAGMA journal_mode=WAL")
-            await db.execute("PRAGMA synchronous=NORMAL")
+            async with self._connect() as db:
+                await db.execute("PRAGMA journal_mode=WAL")
+                await db.execute("PRAGMA synchronous=NORMAL")
+                await db.execute("""
+                    CREATE TABLE IF NOT EXISTS tasks (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        type TEXT NOT NULL,
+                        payload TEXT NOT NULL,
+                        user_id INTEGER NOT NULL,
+                        created_at REAL NOT NULL,
+                        status TEXT DEFAULT 'pending',
+                        retries INTEGER DEFAULT 0
+                    )
+                """)
+                async with db.execute("PRAGMA table_info(tasks)") as cursor:
+                    existing = {row[1] async for row in cursor}
+                for name, decl in _EXTRA_COLUMNS.items():
+                    if name not in existing:
+                        with contextlib.suppress(sqlite3.OperationalError):
+                            # Another process may have added it first.
+                            await db.execute(f"ALTER TABLE tasks ADD COLUMN {name} {decl}")
+                await db.execute("CREATE INDEX IF NOT EXISTS idx_status ON tasks(status)")
+                await db.commit()
 
-            await db.execute("""
-                CREATE TABLE IF NOT EXISTS tasks (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    type TEXT NOT NULL,
-                    payload TEXT NOT NULL,
-                    user_id INTEGER NOT NULL,
-                    created_at REAL NOT NULL,
-                    status TEXT DEFAULT 'pending',
-                    retries INTEGER DEFAULT 0
-                )
-            """)
-            await db.execute("""
-                CREATE INDEX IF NOT EXISTS idx_status ON tasks(status)
-            """)
-            await db.commit()
+            self._initialized = True
+            await self._reclaim_expired()
 
-        # Recover pending tasks from previous session
-        await self._recover_pending()
+            pending = await self._count_status("pending")
+            if pending:
+                logger.info("[Queue] %s has %d pending tasks", self.db_path.name, pending)
 
-        self._initialized = True
+    async def _reclaim_expired(self) -> int:
+        """Return tasks whose lease expired (owner gone) to ``pending``.
 
-    async def _recover_pending(self):
-        """Load pending tasks from database into memory queue.
-
-        Tasks left in ``processing`` by a crash or restart are reset to
-        ``pending`` first so they are retried instead of being stranded.
+        Rows claimed before leases existed have no ``lease_until`` and are
+        treated as expired, matching the old crash-recovery behaviour.
         """
-        async with aiosqlite.connect(self.db_path) as db:
+        now = time.time()
+        self._last_reclaim = now
+        async with self._connect() as db:
             cursor = await db.execute(
-                "UPDATE tasks SET status = 'pending' WHERE status = 'processing'"
+                """UPDATE tasks
+                   SET status = 'pending', lease_owner = NULL, lease_until = NULL
+                   WHERE status = 'processing'
+                     AND (lease_until IS NULL OR lease_until < ?)""",
+                (now,),
             )
             await db.commit()
-            if cursor.rowcount and cursor.rowcount > 0:
-                print(f"[Queue] Reset {cursor.rowcount} interrupted tasks to pending")
+            count = cursor.rowcount or 0
+        if count > 0:
+            logger.warning("[Queue] Reset %d interrupted tasks to pending", count)
+            self._wakeup.set()
+        return count
 
-            db.row_factory = aiosqlite.Row
-            async with db.execute(
-                "SELECT * FROM tasks WHERE status = 'pending' ORDER BY created_at"
-            ) as cursor:
-                count = 0
-                async for row in cursor:
-                    task = Task.from_row(row)
-                    await self._memory_queue.put(task)
-                    count += 1
-
-                if count > 0:
-                    print(f"[Queue] Recovered {count} pending tasks from previous session")
+    # ------------------------------------------------------------------
+    # Producer side
+    # ------------------------------------------------------------------
 
     async def put(self, task: Task) -> int:
-        """
-        Add task to queue.
-        Returns task ID.
-        """
+        """Add task to queue. Returns task ID."""
         if not self._initialized:
             await self.initialize()
 
-        # Save to database first
-        async with aiosqlite.connect(self.db_path) as db:
+        now = time.time()
+        async with self._connect() as db:
             cursor = await db.execute(
-                """INSERT INTO tasks (type, payload, user_id, created_at, status, retries) 
-                   VALUES (?, ?, ?, ?, ?, ?)""",
-                (task.type, json.dumps(task.payload), task.user_id,
-                 time.time(), "pending", 0)
+                """INSERT INTO tasks
+                   (type, payload, user_id, created_at, status, retries, available_at)
+                   VALUES (?, ?, ?, ?, 'pending', 0, ?)""",
+                (task.type, json.dumps(task.payload), task.user_id, now, now),
             )
             await db.commit()
             task.id = cursor.lastrowid
 
-        # Add to memory queue
-        await self._memory_queue.put(task)
+        # The queue stamps insertion time; consumers in any process see this.
+        task.created_at = now
+        task.status = "pending"
+        task.retries = 0
+        self._wakeup.set()
         return task.id
 
+    # ------------------------------------------------------------------
+    # Consumer side
+    # ------------------------------------------------------------------
+
+    async def _claim_next(self) -> Task | None:
+        """Atomically claim the oldest available pending task, if any."""
+        now = time.time()
+        async with self._connect(isolation_level=None) as db:
+            # BEGIN IMMEDIATE takes the write lock up front, so the select and
+            # update below cannot interleave with another process's claim.
+            await db.execute("BEGIN IMMEDIATE")
+            try:
+                async with db.execute(
+                    f"""SELECT {_TASK_COLUMNS} FROM tasks
+                        WHERE status = 'pending' AND available_at <= ?
+                        ORDER BY created_at, id LIMIT 1""",
+                    (now,),
+                ) as cursor:
+                    row = await cursor.fetchone()
+                if row is None:
+                    await db.execute("COMMIT")
+                    return None
+                await db.execute(
+                    """UPDATE tasks
+                       SET status = 'processing', lease_owner = ?, lease_until = ?
+                       WHERE id = ?""",
+                    (self.owner_id, now + self.lease_seconds, row[0]),
+                )
+                await db.execute("COMMIT")
+            except BaseException:
+                with contextlib.suppress(Exception):
+                    await db.execute("ROLLBACK")
+                raise
+
+        task = Task.from_row(row)
+        task.status = "processing"
+        self._held.add(task.id)
+        self._ensure_heartbeat()
+        return task
+
+    async def _seconds_until_next_available(self) -> float | None:
+        async with self._connect() as db, db.execute(
+            "SELECT MIN(available_at) FROM tasks WHERE status = 'pending'"
+        ) as cursor:
+            row = await cursor.fetchone()
+        if not row or row[0] is None:
+            return None
+        return max(0.0, row[0] - time.time())
+
     async def get(self) -> Task:
-        """Get next task from queue."""
+        """Wait for and claim the next task (from any process's ``put``)."""
         if not self._initialized:
             await self.initialize()
 
-        task = await self._memory_queue.get()
+        while True:
+            # Clear before claiming: a put() that lands after this point sets
+            # the event again, so its task cannot be missed.
+            self._wakeup.clear()
 
-        # Mark as processing in database
-        async with aiosqlite.connect(self.db_path) as db:
-            await db.execute(
-                "UPDATE tasks SET status = 'processing' WHERE id = ?",
-                (task.id,)
-            )
-            await db.commit()
+            if time.time() - self._last_reclaim >= self.lease_seconds:
+                await self._reclaim_expired()
 
-        task.status = "processing"
-        return task
+            task = await self._claim_next()
+            if task is not None:
+                return task
+
+            timeout = self.poll_interval
+            delay = await self._seconds_until_next_available()
+            if delay is not None:
+                timeout = min(timeout, delay)
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(self._wakeup.wait(), timeout=max(timeout, 0.01))
 
     async def mark_done(self, task: Task):
         """Mark task as completed."""
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connect() as db:
             await db.execute(
-                "UPDATE tasks SET status = 'done' WHERE id = ?",
-                (task.id,)
+                """UPDATE tasks SET status = 'done', lease_owner = NULL, lease_until = NULL
+                   WHERE id = ?""",
+                (task.id,),
+            )
+            await db.commit()
+        task.status = "done"
+        self._held.discard(task.id)
+
+    async def mark_failed(self, task: Task, error: str):
+        """Mark task as failed, with retry logic.
+
+        Retries are scheduled with ``available_at`` (capped exponential
+        backoff) so neither this worker nor any other blocks while waiting.
+        """
+        task.retries += 1
+
+        async with self._connect() as db:
+            if task.retries >= self.max_retries:
+                await db.execute(
+                    """UPDATE tasks
+                       SET status = 'failed', payload = ?, retries = ?,
+                           lease_owner = NULL, lease_until = NULL
+                       WHERE id = ?""",
+                    (json.dumps({"error": error, "original": task.payload}),
+                     task.retries, task.id),
+                )
+                task.status = "failed"
+            else:
+                delay = min(2 ** task.retries, self.max_backoff_seconds)
+                await db.execute(
+                    """UPDATE tasks
+                       SET status = 'pending', retries = ?, available_at = ?,
+                           lease_owner = NULL, lease_until = NULL
+                       WHERE id = ?""",
+                    (task.retries, time.time() + delay, task.id),
+                )
+                task.status = "pending"
+            await db.commit()
+
+        self._held.discard(task.id)
+        self._wakeup.set()
+
+    # ------------------------------------------------------------------
+    # Lease renewal
+    # ------------------------------------------------------------------
+
+    def _ensure_heartbeat(self) -> None:
+        if self._heartbeat_task is None or self._heartbeat_task.done():
+            self._heartbeat_task = asyncio.get_running_loop().create_task(
+                self._heartbeat()
+            )
+
+    async def renew_leases(self) -> None:
+        """Extend the lease on every task this queue instance currently holds."""
+        if not self._held:
+            return
+        ids = list(self._held)
+        placeholders = ",".join("?" for _ in ids)
+        async with self._connect() as db:
+            await db.execute(
+                f"""UPDATE tasks SET lease_until = ?
+                    WHERE status = 'processing' AND lease_owner = ?
+                      AND id IN ({placeholders})""",
+                (time.time() + self.lease_seconds, self.owner_id, *ids),
             )
             await db.commit()
 
-        self._memory_queue.task_done()
+    async def _heartbeat(self) -> None:
+        interval = max(self.lease_seconds / 3, 0.05)
+        while self._held and not self._shutdown:
+            await asyncio.sleep(interval)
+            try:
+                await self.renew_leases()
+            except Exception as e:  # keep renewing; a missed beat is not fatal
+                logger.error("[Queue] Lease renewal failed for %s: %s", self.db_path.name, e)
 
-    async def mark_failed(self, task: Task, error: str):
-        """Mark task as failed, with retry logic."""
-        task.retries += 1
+    async def close(self) -> None:
+        """Stop lease renewal. Held tasks expire and are recovered elsewhere."""
+        self._shutdown = True
+        if self._heartbeat_task is not None:
+            self._heartbeat_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self._heartbeat_task
+            self._heartbeat_task = None
 
-        if task.retries >= self.max_retries:
-            # Permanent failure
-            async with aiosqlite.connect(self.db_path) as db:
-                await db.execute(
-                    """UPDATE tasks SET status = 'failed', payload = ? WHERE id = ?""",
-                    (json.dumps({"error": error, "original": task.payload}), task.id)
-                )
-                await db.commit()
-        else:
-            # Retry - put back in queue
-            async with aiosqlite.connect(self.db_path) as db:
-                await db.execute(
-                    "UPDATE tasks SET retries = ?, status = 'pending' WHERE id = ?",
-                    (task.retries, task.id)
-                )
-                await db.commit()
-
-            # Re-queue with capped exponential backoff without blocking the worker
-            delay = min(2 ** task.retries, self.max_backoff_seconds)
-            asyncio.get_running_loop().call_later(delay, self._requeue, task)
-
-        self._memory_queue.task_done()
-
-    def _requeue(self, task: Task) -> None:
-        """Put a task back on the in-memory queue after its backoff delay."""
-        if self._shutdown:
-            return
-        self._memory_queue.put_nowait(task)
+    # ------------------------------------------------------------------
+    # Introspection
+    # ------------------------------------------------------------------
 
     def qsize(self) -> int:
-        """Return in-memory queue depth.
+        """Number of tasks waiting in the database (across all processes).
 
-        NOTE: This only reflects tasks currently loaded in memory.  After a
-        restart, recovered tasks are re-added to the memory queue during
-        ``initialize()``, so ``qsize()`` will be accurate again once
-        initialization completes.  For a definitive count of all pending work
-        (including tasks not yet loaded), use ``pending_count()`` instead.
+        Synchronous for callers like metrics and health checks; it is a single
+        indexed COUNT on a local WAL database, which does not block on writers.
         """
-        return self._memory_queue.qsize()
+        if not self._initialized or not self.db_path.exists():
+            return 0
+        try:
+            with contextlib.closing(sqlite3.connect(self.db_path, timeout=5.0)) as conn:
+                row = conn.execute(
+                    "SELECT COUNT(*) FROM tasks WHERE status = 'pending'"
+                ).fetchone()
+            return row[0] if row else 0
+        except sqlite3.Error as e:
+            logger.error("[Queue] qsize failed for %s: %s", self.db_path.name, e)
+            return 0
+
+    async def _count_status(self, status: str) -> int:
+        async with self._connect() as db, db.execute(
+            "SELECT COUNT(*) FROM tasks WHERE status = ?", (status,)
+        ) as cursor:
+            row = await cursor.fetchone()
+            return row[0] if row else 0
 
     async def pending_count(self) -> int:
-        """Return the true number of pending tasks from the database."""
-        async with aiosqlite.connect(self.db_path) as db, db.execute(
+        """Return the number of pending and in-progress tasks from the database."""
+        async with self._connect() as db, db.execute(
             "SELECT COUNT(*) FROM tasks WHERE status IN ('pending', 'processing')"
         ) as cursor:
             row = await cursor.fetchone()
             return row[0] if row else 0
 
     def empty(self) -> bool:
-        """Check if the in-memory queue is empty (see qsize() caveat)."""
-        return self._memory_queue.empty()
+        """True when no task is waiting (see qsize())."""
+        return self.qsize() == 0
 
     async def get_stats(self) -> dict:
         """Get queue statistics."""
-        async with aiosqlite.connect(self.db_path) as db:
-            stats = {}
-            for status in ["pending", "processing", "done", "failed"]:
-                async with db.execute(
-                    "SELECT COUNT(*) FROM tasks WHERE status = ?", (status,)
-                ) as cursor:
-                    row = await cursor.fetchone()
-                    stats[status] = row[0]
-            return stats
+        stats = {}
+        for status in ["pending", "processing", "done", "failed"]:
+            stats[status] = await self._count_status(status)
+        return stats
 
     async def cleanup_old_tasks(self, max_age_hours: int = 24):
         """Remove completed/failed tasks older than specified hours."""
         cutoff = time.time() - (max_age_hours * 3600)
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connect() as db:
             await db.execute(
                 "DELETE FROM tasks WHERE status IN ('done', 'failed') AND created_at < ?",
                 (cutoff,)
@@ -274,6 +447,11 @@ class TaskManager:
         """Initialize all queues."""
         for queue in self.queues.values():
             await queue.initialize()
+
+    async def close_all(self):
+        """Stop lease renewal on all queues."""
+        for queue in self.queues.values():
+            await queue.close()
 
     async def get_all_stats(self) -> dict:
         """Get stats for all queues."""
