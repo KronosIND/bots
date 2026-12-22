@@ -159,7 +159,9 @@ docker compose -f docker-compose-jennifer.yml down
 ### Persistent Queues (`core/persistent_queue.py`)
 - The SQLite file is the source of truth, so the bot and the standalone workers (`worker.py`, `jennifer-worker-*` services) share `data/*_queue.db`. `get()` claims the oldest available task atomically (`BEGIN IMMEDIATE`), so each task goes to exactly one process; idle consumers wake on a local `put()` or poll the file (`poll_interval`).
 - Claimed tasks carry a lease that the owning process renews. Only expired leases (owner crashed or stopped) are reset to `pending`, at `initialize()` and periodically in `get()`; a starting process does not take work another live process is running.
+- `mark_done()` / `mark_failed()` only write while the caller still holds that exact, unexpired claim (per-claim `claim_token`); otherwise they return `False` and leave the row to its new owner. This protects the queue row, not exactly-once Discord or media side effects after a crash.
 - Failed tasks are retried by setting `available_at` (capped exponential backoff), so backoff never blocks a worker.
+- Don't run old and new workers against the same queue files during rollout: old code writes by task ID alone.
 
 ### Standalone Workers (`worker.py`)
 - `JenniferBot(config, worker_mode="image"|"video"|"message")` plus `await bot.login(token)` authenticates over HTTP only (no gateway session, so no events), and `setup_hook` prepares just the queues, history and Redis. Health (8080) and metrics (9090) stay with the main bot, since the workers use host networking.

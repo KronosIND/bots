@@ -13,10 +13,15 @@ Delivery model:
   ``BEGIN IMMEDIATE`` transaction, so two processes can never claim the same
   task.  When nothing is available it waits for a local wake-up or polls the
   database, which is how tasks queued by another process are picked up.
-* A claimed task carries a lease (owner + expiry).  The owning process renews
-  the lease while it holds the task.  Only tasks whose lease has expired (the
-  owner crashed or was stopped) are returned to ``pending``, so a starting
-  process no longer steals work that another live process is running.
+* A claimed task carries a lease (owner, per-claim token, expiry).  The owning
+  process renews the lease while it holds the task.  Only tasks whose lease has
+  expired (the owner crashed or was stopped) are returned to ``pending``, so a
+  starting process no longer steals work that another live process is running.
+* ``mark_done()`` / ``mark_failed()`` only change the row while the caller
+  still holds that exact, unexpired claim.  A worker whose lease expired and
+  whose task was reclaimed gets ``False`` back and leaves the new claim alone.
+  This protects the queue row; it does not make the side effects of a task
+  (Discord posts, generated media) exactly-once after a crash.
 """
 
 import asyncio
@@ -42,7 +47,13 @@ _EXTRA_COLUMNS = {
     "available_at": "REAL NOT NULL DEFAULT 0",
     "lease_owner": "TEXT",
     "lease_until": "REAL",
+    "claim_token": "TEXT",
 }
+
+# A write by the claim holder only applies while that exact claim is current.
+_OWNED_CLAIM = (
+    "id = ? AND status = 'processing' AND claim_token = ? AND lease_until >= ?"
+)
 
 
 @dataclass
@@ -55,6 +66,7 @@ class Task:
     created_at: float
     status: str = "pending"  # pending, processing, done, failed
     retries: int = 0
+    claim_token: str | None = None  # set by get(); identifies this claim
 
     def to_dict(self) -> dict:
         return {
@@ -104,7 +116,7 @@ class PersistentQueue:
         self._wakeup = asyncio.Event()
         self._initialized = False
         self._init_lock = asyncio.Lock()
-        self._held: set[int] = set()
+        self._held: dict[int, str] = {}  # task id -> claim token
         self._heartbeat_task: asyncio.Task | None = None
         self._last_reclaim = 0.0
         self._shutdown = False
@@ -169,7 +181,8 @@ class PersistentQueue:
         async with self._connect() as db:
             cursor = await db.execute(
                 """UPDATE tasks
-                   SET status = 'pending', lease_owner = NULL, lease_until = NULL
+                   SET status = 'pending', lease_owner = NULL, lease_until = NULL,
+                       claim_token = NULL
                    WHERE status = 'processing'
                      AND (lease_until IS NULL OR lease_until < ?)""",
                 (now,),
@@ -215,6 +228,7 @@ class PersistentQueue:
     async def _claim_next(self) -> Task | None:
         """Atomically claim the oldest available pending task, if any."""
         now = time.time()
+        token = uuid.uuid4().hex
         async with self._connect(isolation_level=None) as db:
             # BEGIN IMMEDIATE takes the write lock up front, so the select and
             # update below cannot interleave with another process's claim.
@@ -232,9 +246,10 @@ class PersistentQueue:
                     return None
                 await db.execute(
                     """UPDATE tasks
-                       SET status = 'processing', lease_owner = ?, lease_until = ?
+                       SET status = 'processing', lease_owner = ?, lease_until = ?,
+                           claim_token = ?
                        WHERE id = ?""",
-                    (self.owner_id, now + self.lease_seconds, row[0]),
+                    (self.owner_id, now + self.lease_seconds, token, row[0]),
                 )
                 await db.execute("COMMIT")
             except BaseException:
@@ -244,7 +259,8 @@ class PersistentQueue:
 
         task = Task.from_row(row)
         task.status = "processing"
-        self._held.add(task.id)
+        task.claim_token = token
+        self._held[task.id] = token
         self._ensure_heartbeat()
         return task
 
@@ -281,51 +297,80 @@ class PersistentQueue:
             with contextlib.suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(self._wakeup.wait(), timeout=max(timeout, 0.01))
 
-    async def mark_done(self, task: Task):
-        """Mark task as completed."""
+    def _lost_claim(self, task: Task, action: str) -> bool:
+        self._held.pop(task.id, None)
+        logger.warning(
+            "[Queue] %s: task %s is no longer claimed by this worker (lease expired "
+            "or reclaimed); not marking it %s", self.db_path.name, task.id, action,
+        )
+        return False
+
+    async def mark_done(self, task: Task) -> bool:
+        """Mark task as completed.
+
+        Returns False, and changes nothing, if this worker no longer holds the
+        task's current claim (its lease expired or another worker reclaimed it).
+        """
         async with self._connect() as db:
-            await db.execute(
-                """UPDATE tasks SET status = 'done', lease_owner = NULL, lease_until = NULL
-                   WHERE id = ?""",
-                (task.id,),
+            cursor = await db.execute(
+                f"""UPDATE tasks
+                    SET status = 'done', lease_owner = NULL, lease_until = NULL,
+                        claim_token = NULL
+                    WHERE {_OWNED_CLAIM}""",
+                (task.id, task.claim_token, time.time()),
             )
             await db.commit()
+            owned = cursor.rowcount == 1
+        if not owned:
+            return self._lost_claim(task, "done")
         task.status = "done"
-        self._held.discard(task.id)
+        task.claim_token = None
+        self._held.pop(task.id, None)
+        return True
 
-    async def mark_failed(self, task: Task, error: str):
+    async def mark_failed(self, task: Task, error: str) -> bool:
         """Mark task as failed, with retry logic.
 
         Retries are scheduled with ``available_at`` (capped exponential
         backoff) so neither this worker nor any other blocks while waiting.
+        Returns False, and changes nothing, if this worker no longer holds the
+        task's current claim.
         """
-        task.retries += 1
+        retries = task.retries + 1
+        now = time.time()
 
         async with self._connect() as db:
-            if task.retries >= self.max_retries:
-                await db.execute(
-                    """UPDATE tasks
-                       SET status = 'failed', payload = ?, retries = ?,
-                           lease_owner = NULL, lease_until = NULL
-                       WHERE id = ?""",
-                    (json.dumps({"error": error, "original": task.payload}),
-                     task.retries, task.id),
+            if retries >= self.max_retries:
+                new_status = "failed"
+                cursor = await db.execute(
+                    f"""UPDATE tasks
+                        SET status = 'failed', payload = ?, retries = ?,
+                            lease_owner = NULL, lease_until = NULL, claim_token = NULL
+                        WHERE {_OWNED_CLAIM}""",
+                    (json.dumps({"error": error, "original": task.payload}), retries,
+                     task.id, task.claim_token, now),
                 )
-                task.status = "failed"
             else:
-                delay = min(2 ** task.retries, self.max_backoff_seconds)
-                await db.execute(
-                    """UPDATE tasks
-                       SET status = 'pending', retries = ?, available_at = ?,
-                           lease_owner = NULL, lease_until = NULL
-                       WHERE id = ?""",
-                    (task.retries, time.time() + delay, task.id),
+                new_status = "pending"
+                delay = min(2 ** retries, self.max_backoff_seconds)
+                cursor = await db.execute(
+                    f"""UPDATE tasks
+                        SET status = 'pending', retries = ?, available_at = ?,
+                            lease_owner = NULL, lease_until = NULL, claim_token = NULL
+                        WHERE {_OWNED_CLAIM}""",
+                    (retries, now + delay, task.id, task.claim_token, now),
                 )
-                task.status = "pending"
             await db.commit()
+            owned = cursor.rowcount == 1
 
-        self._held.discard(task.id)
+        if not owned:
+            return self._lost_claim(task, "failed")
+        task.retries = retries
+        task.status = new_status
+        task.claim_token = None
+        self._held.pop(task.id, None)
         self._wakeup.set()
+        return True
 
     # ------------------------------------------------------------------
     # Lease renewal
@@ -338,19 +383,32 @@ class PersistentQueue:
             )
 
     async def renew_leases(self) -> None:
-        """Extend the lease on every task this queue instance currently holds."""
+        """Extend the lease on every claim this queue instance still holds.
+
+        A claim that was reclaimed elsewhere (token no longer matches) is
+        dropped from the held set instead of being extended.
+        """
         if not self._held:
             return
-        ids = list(self._held)
-        placeholders = ",".join("?" for _ in ids)
+        expires = time.time() + self.lease_seconds
+        lost = []
         async with self._connect() as db:
-            await db.execute(
-                f"""UPDATE tasks SET lease_until = ?
-                    WHERE status = 'processing' AND lease_owner = ?
-                      AND id IN ({placeholders})""",
-                (time.time() + self.lease_seconds, self.owner_id, *ids),
-            )
+            for task_id, token in list(self._held.items()):
+                cursor = await db.execute(
+                    """UPDATE tasks SET lease_until = ?
+                       WHERE id = ? AND status = 'processing' AND claim_token = ?""",
+                    (expires, task_id, token),
+                )
+                if cursor.rowcount != 1:
+                    lost.append((task_id, token))
             await db.commit()
+        for task_id, token in lost:
+            if self._held.get(task_id) == token:  # not finished meanwhile
+                self._held.pop(task_id, None)
+                logger.warning(
+                    "[Queue] %s: lost claim on task %s (reclaimed by another worker)",
+                    self.db_path.name, task_id,
+                )
 
     async def _heartbeat(self) -> None:
         interval = max(self.lease_seconds / 3, 0.05)

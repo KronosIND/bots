@@ -187,6 +187,92 @@ class TestLeases:
         await queue.close()
 
 
+async def _row(db_path: Path, task_id: int) -> tuple:
+    async with aiosqlite.connect(db_path) as db, db.execute(
+        "SELECT status, retries, payload, lease_owner, lease_until, claim_token "
+        "FROM tasks WHERE id = ?", (task_id,)
+    ) as cursor:
+        return await cursor.fetchone()
+
+
+async def _stale_and_reclaimed(db_path: Path, max_retries: int = 3):
+    """Worker A's lease expires mid-task and worker B reclaims the row."""
+    a = _fast_queue(db_path, lease_seconds=0.2, max_retries=max_retries)
+    b = _fast_queue(db_path, lease_seconds=0.2, max_retries=max_retries)
+    await a.put(_task())
+    stale = await a.get()
+    await a.close()  # A stalls: no more lease renewal
+    await asyncio.sleep(0.3)
+    current = await asyncio.wait_for(b.get(), timeout=3)
+    assert current.id == stale.id
+    assert current.claim_token != stale.claim_token
+    return a, b, stale, current
+
+
+@pytest.mark.asyncio
+class TestClaimOwnership:
+    """A worker that lost its claim must not change the row for the new owner."""
+
+    async def test_late_mark_done_leaves_new_claim_untouched(self, temp_data_dir: Path):
+        db_path = temp_data_dir / "late_done.db"
+        a, b, stale, current = await _stale_and_reclaimed(db_path)
+        before = await _row(db_path, current.id)
+
+        assert await a.mark_done(stale) is False
+        assert await _row(db_path, current.id) == before
+        assert before[0] == "processing" and before[3] == b.owner_id
+
+        assert await b.mark_done(current) is True
+        assert (await _row(db_path, current.id))[0] == "done"
+        await b.close()
+
+    async def test_late_retry_and_permanent_failure_leave_new_claim_untouched(
+        self, temp_data_dir: Path
+    ):
+        """Both mark_failed branches: requeue (retries left) and permanent failure."""
+        for max_retries, name in ((3, "late_retry.db"), (1, "late_fail.db")):
+            db_path = temp_data_dir / name
+            a, b, stale, current = await _stale_and_reclaimed(db_path, max_retries)
+            before = await _row(db_path, current.id)
+
+            assert await a.mark_failed(stale, "late error") is False
+            assert await _row(db_path, current.id) == before, name
+            assert stale.retries == 0  # nothing was recorded for the lost claim
+
+            assert await b.mark_done(current) is True
+            await b.close()
+
+    async def test_expired_claim_cannot_finish_even_before_reclaim(self, temp_data_dir: Path):
+        db_path = temp_data_dir / "expired.db"
+        a = _fast_queue(db_path, lease_seconds=0.2)
+        await a.put(_task())
+        stale = await a.get()
+        await a.close()
+        await asyncio.sleep(0.3)
+
+        assert await a.mark_done(stale) is False
+        status = (await _row(db_path, stale.id))[0]
+        assert status == "processing"  # left for the next reclaim
+
+        b = _fast_queue(db_path, lease_seconds=0.2)
+        again = await asyncio.wait_for(b.get(), timeout=3)
+        assert again.id == stale.id
+        await b.mark_done(again)
+        await b.close()
+
+    async def test_heartbeat_does_not_extend_a_reclaimed_claim(self, temp_data_dir: Path):
+        db_path = temp_data_dir / "renew.db"
+        a, b, stale, current = await _stale_and_reclaimed(db_path)
+        before = await _row(db_path, current.id)
+
+        await a.renew_leases()  # a late heartbeat from A
+
+        assert await _row(db_path, current.id) == before
+        assert stale.id not in a._held
+        await b.mark_done(current)
+        await b.close()
+
+
 @pytest.mark.asyncio
 class TestRetryBackoff:
     async def test_retry_is_not_delivered_before_backoff(self, temp_data_dir: Path):
