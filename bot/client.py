@@ -44,12 +44,30 @@ tracer = get_tracer()
 
 MESSAGE_WORKER_COUNT = 4
 DEFAULT_FILE_SIZE_LIMIT = 10 * 1024 * 1024
+WORKER_TYPES = ("image", "video", "message")
 
 
 class JenniferBot(discord.AutoShardedClient):
     """Jennifer Discord Bot - Production ready version."""
     
-    def __init__(self, config: JenniferConfig, config_path: str = "config/config.json", **kwargs):
+    def __init__(
+        self,
+        config: JenniferConfig,
+        config_path: str = "config/config.json",
+        worker_mode: Optional[str] = None,
+        **kwargs,
+    ):
+        """Create the bot.
+
+        ``worker_mode`` ("image", "video" or "message") builds a standalone
+        worker for ``worker.py``: ``setup_hook`` then only prepares the shared
+        queues and history, and starts no health/metrics servers, background
+        workers or slash-command sync. The caller logs in over HTTP with
+        ``login()`` (no gateway session, so no events) and then calls
+        ``run_standalone_worker()``.
+        """
+        if worker_mode is not None and worker_mode not in WORKER_TYPES:
+            raise ValueError(f"Unknown worker_mode {worker_mode!r}; expected one of {WORKER_TYPES}")
         # Enable all intents
         intents = discord.Intents.all()
         kwargs.setdefault("allowed_mentions", discord.AllowedMentions.none())
@@ -61,6 +79,7 @@ class JenniferBot(discord.AutoShardedClient):
 
         self.config = config
         self._config_path = config_path
+        self.worker_mode = worker_mode
         self.sanitizer = get_sanitizer(config)
         self.tree = app_commands.CommandTree(self)
 
@@ -87,6 +106,10 @@ class JenniferBot(discord.AutoShardedClient):
     
     async def setup_hook(self):
         """Called when bot is starting up."""
+        if self.worker_mode is not None:
+            await self._setup_standalone_worker()
+            return
+
         # Initialize databases
         await self.task_manager.initialize_all()
         await history_manager.initialize(bot_name=self.config.name)
@@ -126,6 +149,52 @@ class JenniferBot(discord.AutoShardedClient):
             logger.error(f"Failed to sync slash commands: {e}")
 
         logger.info("Bot setup complete (Health: 8080, Metrics: 9090)")
+
+    async def _setup_standalone_worker(self) -> None:
+        """Prepare shared state for a standalone worker process.
+
+        Runs from ``login()``. The health (8080) and metrics (9090) servers
+        stay with the main bot process; the workers use host networking, so
+        starting them here would collide on those ports.
+        """
+        await self.task_manager.initialize_all()
+        await history_manager.initialize(bot_name=self.config.name)
+        try:
+            await redis_manager.connect()
+        except Exception as e:
+            logger.error(f"Redis unavailable, continuing without active-user tracking: {e}")
+        logger.info(f"Standalone {self.worker_mode} worker ready")
+
+    async def run_standalone_worker(self, worker_type: Optional[str] = None) -> None:
+        """Process one task type until the client is closed.
+
+        Requires an authenticated client: queued tasks resolve channels and
+        upload results through the Discord HTTP API, which needs the token
+        that ``login()`` installs.
+        """
+        worker_type = worker_type or self.worker_mode
+        if worker_type not in WORKER_TYPES:
+            raise ValueError(f"Unknown worker type {worker_type!r}; expected one of {WORKER_TYPES}")
+        if self.user is None or self.is_closed():
+            raise RuntimeError(
+                "Log in to Discord (await bot.login(token)) before processing worker tasks"
+            )
+
+        worker = {
+            "image": self._image_worker,
+            "video": self._video_worker,
+            "message": self._message_worker,
+        }[worker_type]
+        task = asyncio.create_task(worker())
+        self._queue_workers.append(task)
+        try:
+            await task
+        except asyncio.CancelledError:
+            # close() cancelling the worker is a normal stop; our own
+            # cancellation (e.g. Ctrl+C) must still propagate.
+            current = asyncio.current_task()
+            if current is not None and current.cancelling():
+                raise
 
     def _on_config_reload(self, new_config: JenniferConfig) -> None:
         """Called by watch_config() whenever config.json changes."""
@@ -518,6 +587,11 @@ class JenniferBot(discord.AutoShardedClient):
         close_all_players()
 
         try:
+            await self.task_manager.close_all()
+        except Exception as e:
+            logger.error(f"Error closing task queues: {e}")
+
+        try:
             await redis_manager.close()
         except Exception as e:
             logger.error(f"Error closing Redis connection: {e}")
@@ -532,6 +606,13 @@ class JenniferBot(discord.AutoShardedClient):
             await health_monitor.stop()
         except Exception as e:
             logger.error(f"Error stopping health monitor: {e}")
+
+        if not hasattr(self, "_AutoShardedClient__queue"):
+            # login() never started (e.g. a worker that failed before
+            # authenticating). AutoShardedClient.close() assumes it did, so
+            # only release the HTTP session here.
+            await self.http.close()
+            return
 
         await super().close()
 
