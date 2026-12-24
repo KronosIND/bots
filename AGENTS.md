@@ -4,330 +4,182 @@
 
 ## Project Overview
 
-**Jennifer** is a human-like Discord AI bot designed to provide engaging, personality-driven conversations. The bot uses Large Language Models (LLMs) to generate contextual responses and can produce images via Stable Diffusion when prompted.
+**Jennifer** is a human-like Discord AI bot designed to provide engaging, personality-driven conversations. The bot uses Large Language Models (LLMs) to generate contextual responses, generates images and videos across multiple backends, and supports voice chat and music playback.
 
 ### Key Capabilities
-- AI-powered conversational responses using OpenAI-compatible APIs
-- Persistent per-user conversation memory
-- Image generation via Automatic1111 Stable Diffusion API
-- Voice channel integration with speech recognition (Whisper) and TTS
-- Music playback from URLs (YouTube, etc.)
-- Integration with OpenClaw Gateway for advanced agent management
+- AI-powered conversational responses via OpenClaw Gateway and OpenAI-compatible APIs
+- Intelligent model routing (`highspeed`, `intelligence`, `uncensored`) with fallback chains
+- Persistent per-user conversation memory (SQLite) and active-conversation tracking (Redis)
+- Multi-backend image generation: Automatic1111, ComfyUI, and InvokeAI
+- Video generation: Z.AI API (cloud) and FramePack (local Gradio)
+- Voice channel integration with speech recognition (Whisper) and Silero TTS
+- Music playback from URLs/search queries (`yt-dlp` + FFmpeg)
+- Non-interactive SSH remote access trigger (`!teamviewer`, power-user-only)
 
 ## Technology Stack
 
 | Component | Technology |
 |-----------|------------|
 | Language | Python 3.12 |
-| Discord Library | discord.py (custom fork for voice receive) |
-| Configuration | JSON with Pydantic validation |
-| Task Queues | SQLite-backed persistent queues (aiosqlite) |
-| Logging | Structured JSON logging with rotation |
+| Discord Library | `discord.py` + `discord-ext-voice-recv` submodule |
+| Configuration | JSON + Pydantic v2 / `pydantic-settings` (`JENNIFER_*` env overrides) |
+| Task Queues | SQLite-backed persistent queues (`aiosqlite`) |
+| Active Session State | Redis (`redis.asyncio`) |
+| Logging & Tracing | `structlog` JSON logging with rotation + OpenTelemetry |
 | Containerization | Docker + Docker Compose |
-| AI Backends | LocalAI, OpenClaw Gateway, vLLM |
-| Image Gen | Automatic1111 Stable Diffusion |
+| AI Backends | OpenClaw Gateway, LocalAI, OpenAI-compatible APIs |
+| Image Gen | Automatic1111, ComfyUI, InvokeAI |
+| Video Gen | Z.AI API, FramePack |
 
 ## Project Structure
 
 ```
 jennifer/
-├── app.py                      # Entry point (refactored, minimal)
+├── app.py                      # Entry point (config load, startup trace, bot launch)
 ├── entrypoint.sh               # Container startup script
 ├── requirements.txt            # Python dependencies
 ├── config.json.template        # Configuration template
 ├── Dockerfile                  # Main bot container
 ├── docker-compose-jennifer.yml # Multi-service orchestration
+├── pytest.ini                  # Pytest configuration
 │
 ├── bot/                        # Discord bot implementation
-│   ├── client.py              # JenniferBot class, event handlers
+│   ├── client.py               # JenniferBot class, workers, event handlers, shutdown
 │   └── commands/
-│       ├── handlers.py        # Command routing and implementations
-│       └── music.py           # Voice channel music player
+│       ├── handlers.py         # Prefix command routing, permissions, implementations
+│       ├── music.py            # Voice channel music player (yt-dlp/FFmpeg)
+│       └── slash_commands.py   # Slash commands (/draw, /status)
 │
 ├── core/                       # Core infrastructure
-│   ├── config.py              # Pydantic configuration models
-│   ├── logging_config.py      # Structured logging setup
-│   └── persistent_queue.py    # SQLite-backed task queues
+│   ├── cache.py                # SQLite response cache with periodic cleanup
+│   ├── config.py               # Pydantic settings models + legacy migration
+│   ├── health.py               # HTTP /health server (:8080, 200/503) + marker files
+│   ├── history.py              # Per-user SQLite conversation history
+│   ├── image_cache.py          # Disk LRU image cache (seeded generations)
+│   ├── logging_config.py       # Structured logging setup
+│   ├── metrics.py              # Prometheus/in-process metrics
+│   ├── persistent_queue.py     # SQLite-backed task queues with crash recovery
+│   ├── personalities.py        # YAML personality profiles
+│   ├── redis_client.py         # Async Redis client for active-user tracking
+│   ├── secrets.py              # Fernet vault for encrypted secrets
+│   ├── service_health.py       # Half-open circuit breaker registry
+│   └── tracing.py              # OpenTelemetry span manager (keyed by span_id)
+│
+├── integrations/               # External service adapters
+│   ├── ai_interface.py         # Abstract text-generation interface
+│   ├── text_generation/
+│   │   └── openai_provider.py  # Shared AsyncOpenAI clients + circuit breaker
+│   └── image_generation/
+│       ├── adapter_factory.py  # Backend selection with read-only ConfigOverlay
+│       ├── base_adapter.py     # Base adapter + async generate_image + helpers
+│       ├── automatic1111_adapter.py
+│       ├── comfyui_adapter.py
+│       ├── invokeai_adapter.py
+│       └── prompt_formatter.py
 │
 ├── utils/                      # Utility modules
-│   ├── interactions.py        # Message processing, history management
-│   ├── openclaw.py            # OpenClaw Gateway client
-│   ├── image_gen.py           # Stable Diffusion integration
-│   ├── voice_recv_class.py    # Voice recognition handler
-│   ├── music.py               # Music playback utilities
-│   ├── model_router.py        # Intelligent model selection
-│   └── discord-ext-voice-recv/ # Custom discord.py voice extension
+│   ├── device_registration.py  # OpenClaw device keypair & pairing
+│   ├── image_gen.py            # Image generation pipeline & Discord upload
+│   ├── interactions.py         # Message processing, history management
+│   ├── model_router.py         # Tiered model routing & content classification
+│   ├── openclaw.py             # OpenClaw Gateway WebSocket RPC client
+│   ├── rate_limiter.py         # TokenBucket rate limiters with idle eviction
+│   ├── sanitization.py         # Prompt sanitizer & prohibited minor-content check
+│   ├── ssl_config.py           # Strict private-IP/Tailscale TLS context helper
+│   ├── stable_diff.py          # Standalone SD generation helper
+│   ├── teamviewer.py           # Non-interactive async SSH TeamViewer trigger
+│   ├── utility_functions.py    # LLM response generation & fallback chain
+│   ├── video_gen.py            # Z.AI and FramePack video generation
+│   ├── voice_recv_class.py     # Voice recognition & lazy-loaded Silero TTS
+│   └── discord-ext-voice-recv/ # Custom discord.py voice extension (git submodule)
 │
-├── integrations/               # External service integrations (empty)
+├── tests/                      # Automated pytest suite (unit + integration)
 ├── config/                     # Runtime configuration (mounted volume)
-├── data/                       # Persistent data (SQLite queues)
-├── logs/                       # Rotated log files
-└── letta/                      # Letta deployment data (PostgreSQL)
+├── data/                       # Persistent data (SQLite queues, history, cache)
+└── logs/                       # Rotated log files
 ```
 
 ## Configuration System
 
 ### Config File Location
-- **Development**: `config/config.json`
+- **Runtime**: `config/config.json`
 - **Template**: `config.json.template`
 
 ### Key Configuration Sections
 
 ```python
-# From core/config.py - Pydantic models
-JenniferConfig:          # Main configuration
-├── name: str           # Bot name (default: "Jennifer")
-├── personality: str    # System personality prompt
-├── appearance: str     # Visual description
-├── discord_token: str  # Discord bot token
-├── allowed_channels: List[int]    # Channel whitelist
-├── ignored_users: List[int]       # User blacklist
-├── power_users: List[int]         # Admin users
-├── sd: SDConfig                    # Stable Diffusion settings
-├── openclaw: OpenClawConfig       # OpenClaw Gateway config
-└── voice: VoiceConfig             # TTS/STT settings
+# From core/config.py - Pydantic BaseSettings models
+JenniferConfig:
+├── name, personality, appearance, log_level
+├── discord_token: str
+├── allowed_channels: list[int]
+├── ignored_users: list[int]
+├── ignored_words: list[str]
+├── power_users: list[int]
+├── sd: SDConfig                 # backend, url, comfy_url, invoke_url, model, rate_limit_per_minute
+├── openclaw: OpenClawConfig     # gateway, token, device_token, model, context_window
+├── model_router: ModelRouterConfig # highspeed/intelligence/uncensored models & fallbacks
+├── video: VideoConfig           # backend (zai/framepack), API keys, rate_limit_per_minute
+└── voice: VoiceConfig           # TTS/STT settings
 ```
 
-### Legacy Config Migration
-The system auto-migrates legacy flat config format (e.g., `OpenClawmodel1` through `OpenClawmodel6`) to the new nested structure via `JenniferConfig._migrate_legacy()`.
+### Precedence & Legacy Migration
+- Nested sections (including `model_router`) are read first; flat legacy keys (e.g. `SDURL`, `SDRateLimit`, `OpenClawmodel1`–`6`) fill any gaps via `JenniferConfig._migrate_legacy_to_dict()`.
+- `JENNIFER_*` environment variables override `config.json` (nested fields use `__`, e.g. `JENNIFER_SD__URL`).
+- Vault secrets (`core/secrets.py`) are merged prior to migration; load the vault key via `JENNIFER_VAULT_KEY` or `JENNIFER_VAULT_KEY_FILE`.
 
 ## Build and Run Commands
 
-### Prerequisites
-- Docker and Docker Compose
-- NVIDIA GPU (optional, for `nvidia` profile)
-- Intel GPU (optional, for `intel` profile)
-
-### Setup (First Time)
 ```bash
-# Create data directories and set permissions
-docker-compose -f docker-compose-jennifer.yml --profile setup run --rm init
-```
+# First-time setup
+docker compose -f docker-compose-jennifer.yml --profile setup run --rm init
 
-### Development Build
-```bash
-# Build the bot image
-docker-compose -f docker-compose-jennifer.yml build jennifer
-```
+# Build bot image
+docker compose -f docker-compose-jennifer.yml build jennifer
 
-### Running the Bot
+# Run bot only (external backends)
+docker compose -f docker-compose-jennifer.yml up -d jennifer
 
-**With NVIDIA GPU (full stack):**
-```bash
-docker-compose -f docker-compose-jennifer.yml --profile nvidia up -d
-```
+# Run full stack with NVIDIA GPU
+docker compose -f docker-compose-jennifer.yml --profile all up -d
 
-**With Intel GPU:**
-```bash
-docker-compose -f docker-compose-jennifer.yml --profile intel up -d
-```
-
-**Bot only (connects to external backends):**
-```bash
-docker-compose -f docker-compose-jennifer.yml up -d jennifer
-```
-
-### Viewing Logs
-```bash
-# Follow bot logs
+# View logs / stop
 docker logs -f jennifer
-
-# View logs with grep
-docker logs jennifer 2>&1 | grep -i error
-```
-
-### Stopping
-```bash
-docker-compose -f docker-compose-jennifer.yml down
-```
-
-## Code Style Guidelines
-
-### Python Style
-- **Follow PEP 8** with 4-space indentation
-- **Maximum line length**: 100 characters
-- **Docstrings**: Google-style docstrings for all public functions/classes
-- **Type hints**: Use typing annotations where practical
-- **Imports**: Group as: stdlib, third-party, local (each group alphabetically)
-
-### Naming Conventions
-- **Classes**: `PascalCase` (e.g., `JenniferBot`, `PersistentQueue`)
-- **Functions/Variables**: `snake_case` (e.g., `handle_command`, `image_queue`)
-- **Constants**: `UPPER_SNAKE_CASE` (e.g., `YTDL_FORMAT_OPTIONS`)
-- **Private**: Leading underscore (e.g., `_cleanup_task`)
-
-### Async Patterns
-- All Discord event handlers are `async`
-- Use `asyncio.Queue` for in-memory queuing
-- Database operations use `aiosqlite` for async SQLite
-- Background tasks are created with `loop.create_task()`
-
-### Error Handling
-```python
-# Preferred pattern
-try:
-    result = await some_async_operation()
-except SpecificException as e:
-    logger.exception(f"Contextual message: {e}")
-    # Handle or re-raise
-except Exception as e:
-    logger.exception(f"Unexpected error in function_name: {e}")
-    raise  # Re-raise unexpected errors
+docker compose -f docker-compose-jennifer.yml down
 ```
 
 ## Architecture Patterns
 
 ### Bot Client (`bot/client.py`)
-The `JenniferBot` class extends `discord.AutoShardedClient`:
-- **Setup Hook**: Initializes databases, loads histories, starts workers
-- **Event Handlers**: `on_ready`, `on_message`, `on_voice_state_update`
-- **Background Workers**: Image generation worker, message processing worker
-- **Graceful Shutdown**: Saves data, cancels workers, closes connections
-
-### Command Routing (`bot/commands/handlers.py`)
-Commands are routed via prefix matching:
-```python
-handlers = [
-    ("!draw", handle_draw_command),
-    ("!play", handle_play_command),
-    # ... more handlers
-]
-```
+`JenniferBot` extends `discord.AutoShardedClient` with `allowed_mentions=discord.AllowedMentions.none()`:
+- **Setup Hook**: Connects Redis (`redis_manager.connect()`), initializes SQLite queues and history, starts the HTTP health server and background workers (4 message workers with per-user locks, image worker, video worker).
+- **Message Pipeline**: Checks `can_respond_in()` (ignored users, channel/thread/DM allowlists) before running `PromptSanitizer.check_safety()`. Prohibited content involving minors (`contains_prohibited_minor_content`) is refused with a short generic message across chat, `!` commands, `!draw`, `/draw`, `!txt2vid`, OpenClaw, OpenAI fallback, and SD generation.
+- **Graceful Shutdown**: Idempotent `close()` cancels workers, closes music players, closes Redis, closes shared OpenAI clients, and stops the health server.
 
 ### Persistent Queues (`core/persistent_queue.py`)
-- Tasks survive container restarts
-- In-memory queue for speed, SQLite for durability
-- Automatic retry with exponential backoff
-- Periodic cleanup of old completed tasks
+- Tasks left in `processing` after a crash or restart are automatically reset to `pending` during `initialize()`.
+- Failed tasks re-queue via `loop.call_later(...)` so backoff delays do not block the worker.
 
-### Task Flow
-1. User sends message/command
-2. `on_message` validates and routes
-3. Task created and added to appropriate queue
-4. Background worker processes task
-5. Result sent to Discord channel
+### Health Checks (`core/health.py`)
+- HTTP `GET http://localhost:8080/health` returns **200** when Discord is ready and **503** (`"unhealthy"`) while disconnected.
+- `docker-compose-jennifer.yml` configures a 60s `start_period` for startup.
 
 ## Testing
 
-### No Formal Test Suite
-This project does **not** currently have automated tests. Testing is manual:
+Run the automated test suite from `jennifer/`:
 
-1. **Unit Testing**: Test individual utilities in Python REPL
-2. **Integration**: Run bot locally with test Discord server
-3. **Commands**: Verify each `!command` responds correctly
-
-### Manual Testing Checklist
 ```bash
-# Test basic connectivity
-!status          # Should show all services green
-
-# Test conversation
-Hello Jennifer   # Should get personality-driven response
-
-# Test commands
-!draw a cat      # Should generate image
-!help            # Should show command list
-!join_vc         # Should join voice channel
-!play <url>      # Should play music
+pytest
+pytest tests/unit -v
+pytest -m "not slow" -v
+pytest --cov=core --cov=utils --cov=bot --cov-report=term-missing
 ```
 
-## Deployment Considerations
+See [tests/README.md](tests/README.md) for test layout, fixtures, and markers.
 
-### Security
-- **Never commit** `config/config.json` (contains secrets)
-- **Never commit** `.env` (contains API keys)
-- Use `config.json.template` as reference
-- Discord tokens and API keys are in the config file
+## Deployment & Security Notes
 
-### Resource Limits (docker-compose)
-```yaml
-# jennifer service
-deploy:
-  resources:
-    limits:
-      cpus: '4'
-      memory: 8G
-    reservations:
-      memory: 2G
-```
-
-### Health Checks
-- Bot: File-based (`/app/healthy`)
-- LocalAI: HTTP `/readyz` endpoint
-- Stable Diffusion: HTTP `/sdapi/v1/memory` endpoint
-
-### Volumes
-- `./config/` → `/app/config/` (config files)
-- `./data/` → `/app/data/` (SQLite databases)
-- `./logs/` → `/app/logs/` (rotated logs)
-- `./nltk_data/` → `/home/appuser/nltk_data` (NLTK corpora)
-
-## Common Tasks
-
-### Adding a New Command
-1. Add handler function in `bot/commands/handlers.py`
-2. Add entry to `handlers` list in `handle_command()`
-3. Add help text in `handle_help_command()`
-
-### Modifying Configuration
-1. Update Pydantic model in `core/config.py`
-2. Add migration logic in `_migrate_legacy()` if needed
-3. Update `config.json.template`
-
-### Adding a New Integration
-1. Create module in `integrations/` or `utils/`
-2. Import and use in `bot/commands/handlers.py`
-3. Add configuration to `JenniferConfig` if needed
-
-## Troubleshooting
-
-### Bot Won't Start
-```bash
-# Check config syntax
-python -c "import json; json.load(open('config/config.json'))"
-
-# Check logs
-docker logs jennifer
-```
-
-### Queue Not Processing
-```bash
-# Check queue status
-sqlite3 data/image_queue.db "SELECT * FROM tasks WHERE status='pending';"
-```
-
-### Voice Not Working
-- Ensure `discord-ext-voice-recv` is installed
-- Verify FFmpeg is available in container
-- Check voice channel permissions
-
-## External Dependencies
-
-### Required Services (for full functionality)
-| Service | Default URL | Purpose |
-|---------|-------------|---------|
-| LocalAI | `http://localhost:38078` | LLM inference |
-| Stable Diffusion | `http://localhost:7860` | Image generation |
-| OpenClaw Gateway | Configurable | Advanced agent management |
-
-### Python Package Highlights
-- `discord.py` - Discord API wrapper
-- `pydantic>=2.0` - Configuration validation
-- `aiosqlite>=0.19.0` - Async SQLite
-- `yt-dlp` - YouTube/audio extraction
-- `openai-whisper` - Speech recognition
-- `torch`, `transformers`, `diffusers` - ML libraries
-
-## Development Workflow
-
-1. **Make changes** to source files
-2. **Test locally** with `docker-compose up --build`
-3. **Check logs** for errors
-4. **Verify commands** work in test Discord server
-5. **Commit** (do not commit config files with secrets)
-
-## Contact & References
-
-- **Original inspiration**: Modified clone of [IsaBot](https://github.com/Raw-Darkness/IsaBot)
-- **Project language**: English (all code and documentation)
-- **Primary deployment**: Docker Compose on Linux hosts
+- **Never commit** `config/config.json`, `.env`, or `config/master.key`.
+- `!teamviewer` is restricted to `config.power_users` only (in both guilds and DMs) and uses non-interactive `asyncio.create_subprocess_exec("ssh", ...)`.
+- `utils/ssl_config.py` only relaxes TLS verification for verified private/loopback/Tailscale IPs (`ipaddress`) and exact `.ts.net` / `.tailscale.net` suffixes.
+- Conversation content is logged at `DEBUG`; `INFO` logs only message counts and character lengths.

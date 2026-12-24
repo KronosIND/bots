@@ -4,20 +4,20 @@ Uses SSH key-based authentication (no hardcoded passwords).
 """
 
 import asyncio
-import os
 import logging
+import os
 
 logger = logging.getLogger(__name__)
 
 
-def _ssh_connect_sync(ssh_host: str, ssh_user: str, ssh_key_path: str) -> tuple[bool, str]:
-    """Synchronous SSH + TeamViewer execution (runs in thread pool).
+async def _ssh_connect(
+    ssh_host: str, ssh_user: str, ssh_key_path: str, timeout: float = 90.0
+) -> tuple[bool, str]:
+    """Execute the TeamViewer script on the remote host via non-interactive SSH.
 
     Returns:
         (success, message) tuple
     """
-    import pexpect
-
     # List form avoids argument-splitting issues if env vars contain spaces
     ssh_args = [
         "-i", ssh_key_path,
@@ -25,51 +25,56 @@ def _ssh_connect_sync(ssh_host: str, ssh_user: str, ssh_key_path: str) -> tuple[
         "-o", "ConnectTimeout=10",
         "-o", "BatchMode=yes",
         f"{ssh_user}@{ssh_host}",
+        "sudo", "/usr/local/bin/teamviewer.sh",
     ]
 
+    proc: asyncio.subprocess.Process | None = None
     try:
-        ssh_conn = pexpect.spawn("ssh", ssh_args, timeout=30)
-
-        patterns = ["passphrase", r"[$#]", "password:", pexpect.EOF, pexpect.TIMEOUT]
-        index = ssh_conn.expect(patterns, timeout=30)
-
-        if index == 0:  # Passphrase prompt
-            ssh_conn.close()
-            return False, "SSH key requires passphrase. Please use an unencrypted key."
-
-        if index == 2:  # Password prompt — key not accepted
-            ssh_conn.close()
-            return False, "SSH key not accepted. Check key permissions and authorized_keys."
-
-        if index == 1:  # Got shell prompt
-            logger.info("SSH connection established, executing command...")
-            ssh_conn.sendline("sudo /usr/local/bin/teamviewer.sh")
-
-            cmd_index = ssh_conn.expect(
-                [r"[$#]", pexpect.EOF, pexpect.TIMEOUT],
-                timeout=60,
-            )
-
-            if cmd_index in (0, 1):
-                output = ssh_conn.before.decode("utf-8", errors="ignore")
-                logger.info("Command output: %s", output[:500])
-                ssh_conn.close()
-                return True, "TeamViewer activated successfully!"
-
-            ssh_conn.close()
-            return False, "Command timed out."
-
-        if index == 3:  # EOF
-            logger.error("SSH EOF: %s", ssh_conn.before)
-            return False, "SSH connection closed unexpectedly."
-
-        # Timeout
-        ssh_conn.close()
-        return False, "SSH connection timed out."
-
+        proc = await asyncio.create_subprocess_exec(
+            "ssh",
+            *ssh_args,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout_bytes, stderr_bytes = await asyncio.wait_for(
+            proc.communicate(), timeout=timeout
+        )
+    except asyncio.TimeoutError:
+        if proc is not None and proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+        logger.error("TeamViewer SSH command timed out after %.0fs", timeout)
+        return False, "SSH command timed out."
+    except FileNotFoundError:
+        logger.error("ssh binary not found")
+        return False, "SSH client is not installed."
     except Exception:
-        logger.exception("Pexpect error in TeamViewer")
+        if proc is not None and proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+        logger.exception("SSH execution error in TeamViewer")
         return False, "Failed to execute SSH command."
+
+    stdout = stdout_bytes.decode("utf-8", errors="ignore").strip()
+    stderr = stderr_bytes.decode("utf-8", errors="ignore").strip()
+
+    if proc.returncode == 0:
+        if stdout:
+            logger.info("Command output: %s", stdout[:500])
+        return True, "TeamViewer activated successfully!"
+
+    stderr_lower = stderr.lower()
+    if "passphrase" in stderr_lower:
+        return False, "SSH key requires passphrase. Please use an unencrypted key."
+    if "permission denied" in stderr_lower:
+        return False, "SSH key not accepted. Check key permissions and authorized_keys."
+
+    logger.error(
+        "TeamViewer SSH failed (exit %s): %s",
+        proc.returncode,
+        (stderr or stdout)[:500],
+    )
+    return False, f"TeamViewer command failed (exit code {proc.returncode})."
 
 
 async def teamviewer(config, message):
@@ -109,15 +114,7 @@ async def teamviewer(config, message):
     logger.info("Connecting to %s as %s", ssh_host, ssh_user)
 
     try:
-        # Run blocking pexpect operations in a thread so the event loop stays free
-        success, msg = await asyncio.wait_for(
-            asyncio.to_thread(_ssh_connect_sync, ssh_host, ssh_user, ssh_key_path),
-            timeout=120.0,
-        )
-    except asyncio.TimeoutError:
-        await message.channel.send("❌ SSH operation timed out.")
-        logger.error("TeamViewer SSH timed out")
-        return False
+        success, msg = await _ssh_connect(ssh_host, ssh_user, ssh_key_path, timeout=90.0)
     except Exception:
         logger.exception("TeamViewer command failed")
         await message.channel.send("❌ An unexpected error occurred.")

@@ -14,6 +14,7 @@ Usage:
 
 Environment Variables:
     LOG_LEVEL                    - Logging level (DEBUG, INFO, WARNING, ERROR)
+    ENABLE_TRACEMALLOC           - Enable tracemalloc memory tracing (default: false)
     CONFIG_PATH                  - Path to config file (default: config/config.json)
     ENABLE_TRACING               - Enable end-to-end tracing (default: true)
     SD_URL                       - Stable Diffusion (A1111) base URL
@@ -29,19 +30,19 @@ import os
 import sys
 import tracemalloc
 
-from core.config import load_config
-from core.logging_config import setup_logging
-from core.tracing import get_tracer, tracer
 from bot.client import start_bot
+from core.config import load_config
+from core.tracing import tracer
 
-# Enable memory tracing for debugging
-tracemalloc.start()
+# Memory tracing is expensive; only enable it when debugging leaks
+if os.getenv("ENABLE_TRACEMALLOC", "false").lower() == "true":
+    tracemalloc.start()
 
 
 def main():
     """Main entry point with tracing."""
     enable_tracing = os.getenv("ENABLE_TRACING", "true").lower() == "true"
-    
+
     try:
         # Start root trace
         if enable_tracing:
@@ -49,7 +50,7 @@ def main():
                 "version": "2.0",
                 "python_version": sys.version,
             })
-        
+
         # Load configuration
         config_path = os.getenv("CONFIG_PATH", "config/config.json")
         config = load_config(config_path)
@@ -59,7 +60,11 @@ def main():
 
         # Start bot with tracing (pass path for live reload watcher)
         asyncio.run(start_bot(config, config_path=config_path))
-        
+
+        if enable_tracing:
+            tracer.add_event("app_shutdown")
+            tracer.end_trace()
+
     except FileNotFoundError as e:
         if enable_tracing:
             tracer.add_event("config_load_failed", {"error": str(e)})

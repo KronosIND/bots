@@ -6,16 +6,15 @@ based on configuration. It supports Automatic1111, ComfyUI, and InvokeAI backend
 """
 
 import logging
-from typing import Dict, Any, Type
+from typing import Any
 
-from integrations.image_generation.base_adapter import BaseImageAdapter
 from integrations.image_generation.automatic1111_adapter import Automatic1111Adapter
+from integrations.image_generation.base_adapter import BaseImageAdapter
 from integrations.image_generation.comfyui_adapter import ComfyUIAdapter
 from integrations.image_generation.invokeai_adapter import InvokeAIAdapter
 
-
 # Registry of available adapters
-ADAPTER_REGISTRY: Dict[str, Type[BaseImageAdapter]] = {
+ADAPTER_REGISTRY: dict[str, type[BaseImageAdapter]] = {
     "automatic1111": Automatic1111Adapter,
     "auto": Automatic1111Adapter,  # Alias
     "a1111": Automatic1111Adapter,  # Alias
@@ -25,6 +24,37 @@ ADAPTER_REGISTRY: Dict[str, Type[BaseImageAdapter]] = {
     "invokeai": InvokeAIAdapter,
     "invoke": InvokeAIAdapter,  # Alias
 }
+
+
+class ConfigOverlay:
+    """Read-only view over a config that overrides selected keys.
+
+    Lets adapters see backend-specific values (e.g. ``SDURL``) without
+    mutating the shared config object, whose nested Pydantic models would
+    otherwise be written through by ``__setitem__``.
+    """
+
+    def __init__(self, base: Any, overrides: dict[str, Any]):
+        self._base = base
+        self._overrides = dict(overrides)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        if key in self._overrides:
+            return self._overrides[key]
+        return self._base.get(key, default)
+
+    def __getitem__(self, key: str) -> Any:
+        if key in self._overrides:
+            return self._overrides[key]
+        return self._base[key]
+
+    def __contains__(self, key: str) -> bool:
+        return key in self._overrides or key in self._base
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("_"):
+            raise AttributeError(name)
+        return getattr(self._base, name)
 
 
 def get_available_adapters() -> list:
@@ -39,7 +69,7 @@ def get_available_adapters() -> list:
 
 def create_adapter(
     backend: str,
-    config: Dict[str, Any]
+    config: dict[str, Any]
 ) -> BaseImageAdapter:
     """
     Create an image generation adapter based on the backend name.
@@ -55,7 +85,7 @@ def create_adapter(
         ValueError: If the backend is not supported
     """
     backend_lower = backend.lower().strip()
-    
+
     if backend_lower not in ADAPTER_REGISTRY:
         available = ", ".join(sorted(set(cls.__name__ for cls in ADAPTER_REGISTRY.values())))
         error_msg = (
@@ -65,15 +95,15 @@ def create_adapter(
         )
         logging.error(error_msg)
         raise ValueError(error_msg)
-    
+
     adapter_class = ADAPTER_REGISTRY[backend_lower]
     adapter = adapter_class(config)
-    
+
     logging.info(f"Created adapter '{adapter.name}' for backend '{backend}'")
     return adapter
 
 
-def create_adapter_from_config(config: Dict[str, Any]) -> BaseImageAdapter:
+def create_adapter_from_config(config: dict[str, Any]) -> BaseImageAdapter:
     """
     Create an adapter using the backend specified in the configuration.
     
@@ -93,33 +123,25 @@ def create_adapter_from_config(config: Dict[str, Any]) -> BaseImageAdapter:
         logging.warning("SDBackend not specified in config, defaulting to 'automatic1111'")
         backend = "automatic1111"
 
-    # Work on a shallow copy so we never mutate the caller's config object.
-    # (Pydantic models support model_copy(); plain dicts support .copy().)
-    try:
-        effective_config = config.model_copy()
-    except AttributeError:
-        effective_config = dict(config)
-
-    # Select the appropriate URL based on backend
     backend_lower = backend.lower()
+    override_url = None
     if backend_lower in ["comfyui", "comfy"]:
-        comfy_url = config.get("SDComfyURL")
-        logging.debug(f"ComfyUI URL resolution: SDURL={config.get('SDURL')}, SDComfyURL={comfy_url}")
-        if comfy_url:
-            effective_config["SDURL"] = comfy_url
-            logging.info(f"Using ComfyUI URL: {comfy_url}")
+        override_url = config.get("SDComfyURL")
+        logging.debug(f"ComfyUI URL resolution: SDURL={config.get('SDURL')}, SDComfyURL={override_url}")
     elif backend_lower in ["invokeai", "invoke"]:
-        invoke_url = config.get("SDInvokeURL")
-        if invoke_url:
-            effective_config["SDURL"] = invoke_url
-            logging.info(f"Using InvokeAI URL: {invoke_url}")
+        override_url = config.get("SDInvokeURL")
+
+    effective_config = config
+    if override_url:
+        effective_config = ConfigOverlay(config, {"SDURL": override_url})
+        logging.debug(f"Using {backend_lower} URL: {override_url}")
 
     return create_adapter(backend, effective_config)
 
 
 def register_adapter(
     name: str,
-    adapter_class: Type[BaseImageAdapter],
+    adapter_class: type[BaseImageAdapter],
     aliases: list = None
 ) -> None:
     """
@@ -133,11 +155,11 @@ def register_adapter(
         aliases: Optional list of alias names for the adapter
     """
     ADAPTER_REGISTRY[name.lower()] = adapter_class
-    
+
     if aliases:
         for alias in aliases:
             ADAPTER_REGISTRY[alias.lower()] = adapter_class
-    
+
     logging.info(f"Registered adapter '{name}' with aliases: {aliases}")
 
 
@@ -174,12 +196,12 @@ def get_backend_display_name(backend: str) -> str:
         "invokeai": "InvokeAI",
         "invoke": "InvokeAI",
     }
-    
+
     return display_names.get(backend.lower(), backend)
 
 
 # Convenience function for quick adapter creation
-def get_adapter(config: Dict[str, Any]) -> BaseImageAdapter:
+def get_adapter(config: dict[str, Any]) -> BaseImageAdapter:
     """
     Get an adapter instance from configuration.
     

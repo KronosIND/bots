@@ -39,6 +39,7 @@
     "SDSampler": "DPM++ 2M",
     "SDScheduler": "automatic",
     "SDmodel": "cyberrealistic_classic40",
+    "SDRateLimit": 3,
     "SDOpenAI": "Stable Diffusion is a deep learning text-to-image model that generates images based on prompts. These prompts can specify the desired elements of the image, such as the appearance of characters, background, color and lighting effects, as well as the theme and style of the image. Keywords are separated by commas (,), Multiple parentheses (()) add weight to details. In addition, if {} are used they represents the fusion of a description. Using the information provided, provide a prompt that details the following content. You are directly prompting Stable Diffusion, so be very detailed and specific. The more details you give the better the output will be. Start the prompts directly without using natural language to describe them: ",
     "Name": "",
     "Personality": "",

@@ -2,7 +2,7 @@
 OpenClaw Device Registration
 
 Handles first-run device identity generation and gateway pairing.
-Called from app.py before Discord login.
+Intended to be awaited at startup (before Discord login) via ensure_device_registered().
 
 Flow:
   1. If no identity file → generate Ed25519 keypair, write identity file
@@ -18,7 +18,11 @@ import hashlib
 import json
 import logging
 import os
+import shutil
+import ssl
+import tempfile
 import time
+import urllib.parse
 import uuid
 from pathlib import Path
 
@@ -31,6 +35,9 @@ logger = logging.getLogger(__name__)
 RETRY_INTERVAL_S = 10
 # Max time to wait for remote approval before giving up and continuing without device auth
 APPROVAL_TIMEOUT_S = 300
+# Max time for a single connect/pair/rotate attempt
+ATTEMPT_TIMEOUT_S = 30
+PRIVATE_FILE_MODE = 0o600
 
 
 # ---------------------------------------------------------------------------
@@ -81,6 +88,43 @@ def generate_device_identity() -> dict:
         "privateKeyPem": _ed25519_private_key_to_pkcs8_pem(seed_bytes),
         "createdAt": int(time.time() * 1000),
     }
+
+
+def _write_private_json(path: str, data: dict, indent: int) -> None:
+    """Create a new JSON file readable only by the owner (fails if it already exists)."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, PRIVATE_FILE_MODE)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=indent)
+
+
+def _restrict_permissions(path: str) -> None:
+    """Best-effort chmod to owner-only for an existing secret file."""
+    try:
+        os.chmod(path, PRIVATE_FILE_MODE)
+    except OSError as e:
+        logger.warning(f"Could not restrict permissions on {path}: {e}")
+
+
+def _atomic_write_json(path: str, data: dict, indent: int) -> None:
+    """Atomically replace a JSON file, preserving its permission bits."""
+    directory = os.path.dirname(os.path.abspath(path))
+    fd, tmp_path = tempfile.mkstemp(dir=directory, prefix=".tmp-", suffix=".json")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=indent)
+            f.flush()
+            os.fsync(f.fileno())
+        if os.path.exists(path):
+            shutil.copymode(path, tmp_path)
+        else:
+            os.chmod(tmp_path, PRIVATE_FILE_MODE)
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
 
 
 # ---------------------------------------------------------------------------
@@ -136,113 +180,119 @@ def _build_signed_device(identity: dict, *, nonce: str, device_token: str,
 async def _try_pair_and_rotate(gateway_url: str, api_token: str, identity: dict,
                                 device_token: str) -> tuple[str | None, str | None]:
     """
-    Attempt one WebSocket connect cycle.
+    Attempt one WebSocket connect cycle, bounded by ATTEMPT_TIMEOUT_S.
     Returns (token, None) on success, (None, requestId) if pairing required, (None, None) on other error.
     """
-    ws_url = _ws_url(gateway_url)
-    scopes = ["operator.admin", "operator.write", "operator.read"]
     try:
-        ssl_ctx = None
-        if ws_url.startswith("wss://"):
-            import ssl as ssl_module
-            ssl_ctx = ssl_module.create_default_context()
-
-        async with aiohttp.ClientSession() as session:
-            async with session.ws_connect(ws_url, ssl=ssl_ctx, timeout=aiohttp.ClientTimeout(total=30)) as ws:
-                # Wait for challenge
-                challenge_nonce = None
-                async for msg in ws:
-                    if msg.type == aiohttp.WSMsgType.TEXT:
-                        data = json.loads(msg.data)
-                        if data.get("type") == "event" and data.get("event") == "connect.challenge":
-                            challenge_nonce = (data.get("payload") or {}).get("nonce", "").strip()
-                            if challenge_nonce:
-                                break
-                    elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
-                        return None, None
-
-                if not challenge_nonce:
-                    logger.warning("Device registration: no challenge nonce received")
-                    return None, None
-
-                # Build connect frame
-                req_id = str(uuid.uuid4())
-                connect_frame = {
-                    "type": "req",
-                    "id": req_id,
-                    "method": "connect",
-                    "params": {
-                        "minProtocol": 3,
-                        "maxProtocol": 3,
-                        "client": {
-                            "id": "gateway-client",
-                            "displayName": "bot-device-registration",
-                            "version": "1.0.0",
-                            "platform": "linux",
-                            "mode": "backend",
-                        },
-                        "role": "operator",
-                        "scopes": scopes,
-                        "auth": {"deviceToken": device_token or api_token},
-                        "device": _build_signed_device(
-                            identity, nonce=challenge_nonce,
-                            device_token=device_token or api_token,
-                            client_id="gateway-client", client_mode="backend",
-                            role="operator", scopes=scopes,
-                        ),
-                    },
-                }
-                await ws.send_json(connect_frame)
-
-                # Wait for connect response
-                connect_ok = False
-                pair_request_id = None
-                async for msg in ws:
-                    if msg.type == aiohttp.WSMsgType.TEXT:
-                        data = json.loads(msg.data)
-                        if data.get("type") == "res" and data.get("id") == req_id:
-                            if data.get("ok"):
-                                connect_ok = True
-                            else:
-                                err = data.get("error") or {}
-                                details = err.get("details") or {}
-                                pair_request_id = details.get("requestId")
-                            break
-                    elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
-                        break
-
-                if not connect_ok:
-                    return None, pair_request_id
-
-                # Connected — rotate device token
-                rotate_id = str(uuid.uuid4())
-                rotate_frame = {
-                    "type": "req",
-                    "id": rotate_id,
-                    "method": "device.token.rotate",
-                    "params": {
-                        "deviceId": identity["deviceId"],
-                        "role": "operator",
-                        "scopes": scopes,
-                    },
-                }
-                await ws.send_json(rotate_frame)
-
-                async for msg in ws:
-                    if msg.type == aiohttp.WSMsgType.TEXT:
-                        data = json.loads(msg.data)
-                        if data.get("type") == "res" and data.get("id") == rotate_id:
-                            if data.get("ok"):
-                                token = (data.get("result") or {}).get("token")
-                                return token, None
-                            else:
-                                logger.warning(f"device.token.rotate failed: {data.get('error')}")
-                                return None, None
-                    elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
-                        break
-
+        async with asyncio.timeout(ATTEMPT_TIMEOUT_S):
+            return await _pair_and_rotate_once(gateway_url, api_token, identity, device_token)
+    except TimeoutError:
+        logger.debug(f"Device registration attempt timed out after {ATTEMPT_TIMEOUT_S}s")
     except Exception as e:
         logger.debug(f"Device registration connect attempt failed: {e}")
+    return None, None
+
+
+async def _pair_and_rotate_once(gateway_url: str, api_token: str, identity: dict,
+                                device_token: str) -> tuple[str | None, str | None]:
+    ws_url = _ws_url(gateway_url)
+    scopes = ["operator.admin", "operator.write", "operator.read"]
+    ssl_ctx = ssl.create_default_context() if ws_url.startswith("wss://") else None
+
+    async with aiohttp.ClientSession() as session:
+        async with session.ws_connect(ws_url, ssl=ssl_ctx) as ws:
+            # Wait for challenge
+            challenge_nonce = None
+            async for msg in ws:
+                if msg.type == aiohttp.WSMsgType.TEXT:
+                    data = json.loads(msg.data)
+                    if data.get("type") == "event" and data.get("event") == "connect.challenge":
+                        nonce = (data.get("payload") or {}).get("nonce")
+                        if isinstance(nonce, str) and nonce.strip():
+                            challenge_nonce = nonce.strip()
+                            break
+                elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
+                    return None, None
+
+            if not challenge_nonce:
+                logger.warning("Device registration: no challenge nonce received")
+                return None, None
+
+            # Build connect frame
+            req_id = str(uuid.uuid4())
+            connect_frame = {
+                "type": "req",
+                "id": req_id,
+                "method": "connect",
+                "params": {
+                    "minProtocol": 3,
+                    "maxProtocol": 3,
+                    "client": {
+                        "id": "gateway-client",
+                        "displayName": "bot-device-registration",
+                        "version": "1.0.0",
+                        "platform": "linux",
+                        "mode": "backend",
+                    },
+                    "role": "operator",
+                    "scopes": scopes,
+                    "auth": {"deviceToken": device_token or api_token},
+                    "device": _build_signed_device(
+                        identity, nonce=challenge_nonce,
+                        device_token=device_token or api_token,
+                        client_id="gateway-client", client_mode="backend",
+                        role="operator", scopes=scopes,
+                    ),
+                },
+            }
+            await ws.send_json(connect_frame)
+
+            # Wait for connect response
+            connect_ok = False
+            pair_request_id = None
+            async for msg in ws:
+                if msg.type == aiohttp.WSMsgType.TEXT:
+                    data = json.loads(msg.data)
+                    if data.get("type") == "res" and data.get("id") == req_id:
+                        if data.get("ok"):
+                            connect_ok = True
+                        else:
+                            err = data.get("error")
+                            details = (err.get("details") if isinstance(err, dict) else None) or {}
+                            pair_request_id = details.get("requestId")
+                        break
+                elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
+                    break
+
+            if not connect_ok:
+                return None, pair_request_id
+
+            # Connected — rotate device token
+            rotate_id = str(uuid.uuid4())
+            rotate_frame = {
+                "type": "req",
+                "id": rotate_id,
+                "method": "device.token.rotate",
+                "params": {
+                    "deviceId": identity["deviceId"],
+                    "role": "operator",
+                    "scopes": scopes,
+                },
+            }
+            await ws.send_json(rotate_frame)
+
+            async for msg in ws:
+                if msg.type == aiohttp.WSMsgType.TEXT:
+                    data = json.loads(msg.data)
+                    if data.get("type") == "res" and data.get("id") == rotate_id:
+                        if data.get("ok"):
+                            result = data.get("payload") or data.get("result") or {}
+                            return result.get("token"), None
+                        else:
+                            logger.warning(f"device.token.rotate failed: {data.get('error')}")
+                            return None, None
+                elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
+                    break
 
     return None, None
 
@@ -257,7 +307,7 @@ async def ensure_device_registered(config_path: str) -> None:
     Reads and writes config_path in place.
     No-op if OpenClawDeviceToken and identity file are already configured.
     """
-    with open(config_path, "r", encoding="utf-8") as f:
+    with open(config_path, encoding="utf-8") as f:
         raw = json.load(f)
 
     gateway_url = raw.get("OpenClawGateway", "").strip()
@@ -282,11 +332,11 @@ async def ensure_device_registered(config_path: str) -> None:
         logger.info(f"Generating new device identity → {identity_path}")
         identity_file.parent.mkdir(parents=True, exist_ok=True)
         identity = generate_device_identity()
-        with open(identity_path, "w", encoding="utf-8") as f:
-            json.dump(identity, f, indent=2)
+        _write_private_json(identity_path, identity, indent=2)
         logger.info(f"Device identity created: deviceId={identity['deviceId']}")
     else:
-        with open(identity_path, "r", encoding="utf-8") as f:
+        _restrict_permissions(identity_path)
+        with open(identity_path, encoding="utf-8") as f:
             identity = json.load(f)
         logger.debug(f"Loaded existing device identity: deviceId={identity['deviceId']}")
 
@@ -298,7 +348,6 @@ async def ensure_device_registered(config_path: str) -> None:
     logger.info(f"No device token — initiating gateway pairing for deviceId={identity['deviceId']}")
 
     # Detect local vs remote gateway
-    import urllib.parse
     parsed = urllib.parse.urlparse(gateway_url)
     is_local = parsed.hostname in ("localhost", "127.0.0.1", "::1")
 
@@ -313,8 +362,7 @@ async def ensure_device_registered(config_path: str) -> None:
         if token:
             logger.info(f"Device registered and token obtained (attempt {attempt})")
             raw["OpenClawDeviceToken"] = token
-            with open(config_path, "w", encoding="utf-8") as f:
-                json.dump(raw, f, indent=4)
+            _atomic_write_json(config_path, raw, indent=4)
             logger.info("config.json updated with OpenClawDeviceToken")
             return
 

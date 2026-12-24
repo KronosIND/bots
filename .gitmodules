@@ -1,0 +1,3 @@
+[submodule "utils/discord-ext-voice-recv"]
+	path = utils/discord-ext-voice-recv
+	url = https://github.com/KronosIND/discord-ext-voice-recv.git

@@ -1,50 +1,97 @@
 import asyncio
+import io
 import logging
 import re
-import io
-import discord
+
 import aiohttp
-import base64
-import copy
-from utils.utility_functions import (
-    generate_response,
-    try_generate_response,
-)
-from utils.model_router import detect_uncensored_content
+import discord
 from PIL import Image
-from utils.ssl_config import SSLConfigManager
-from integrations.image_generation import create_adapter_from_config, PromptFormatter, ComfyUIAdapter, InvokeAIAdapter
-from core.tracing import get_tracer, SpanStatus
+
 from core.service_health import ServiceRegistry
+from core.tracing import SpanStatus, get_tracer
+from integrations.image_generation import (
+	ImageBackendError,
+	PromptFormatter,
+	create_adapter_from_config,
+)
+from integrations.image_generation.base_adapter import (
+	DEFAULT_GENERATION_TIMEOUT,
+	decode_base64_image,
+	request_kwargs,
+)
 from utils.rate_limiter import RateLimiterManager
+from utils.sanitization import contains_prohibited_minor_content
+from utils.ssl_config import SSLConfigManager
+from utils.utility_functions import (
+	generate_response,
+)
 
 tracer = get_tracer()
 _rate_manager = RateLimiterManager()
 
+REFUSAL_MESSAGE = "I can't help with that."
+DEFAULT_UPLOAD_LIMIT_BYTES = 10 * 1024 * 1024
+_UPLOAD_SAFETY_MARGIN_BYTES = 64 * 1024
+_OPTIONS_TIMEOUT = 30.0
+_MODEL_SWITCH_TIMEOUT = 120.0
+_ERROR_PROMPT_PREFIXES = (
+	"⚠️ openclaw gateway error",
+	"❌ connection to openclaw failed",
+	"i can't talk right now",
+	"i'm currently experiencing high load",
+)
+
+
+class ProhibitedContentError(ValueError):
+	"""Raised when an image prompt is refused by the child-safety filter."""
+
+
+async def _safe_edit(draw_msg, **kwargs):
+	"""Edit the status message, logging instead of raising on Discord errors."""
+	try:
+		await draw_msg.edit(**kwargs)
+	except discord.HTTPException as e:
+		logging.warning(f"Could not edit image status message: {e}")
+
+
+def _image_rate_limit(config):
+	"""Return the per-user image generation rate limit (requests per minute)."""
+	limit = getattr(getattr(config, 'sd', None), 'rate_limit_per_minute', None)
+	if limit is None:
+		limit = config.get('SDRateLimit', 3)
+	return limit
+
 
 async def handle_image_generation(config, message, user_message_histories, bot, draw_msg):
+	user_id = message.author.id
 	try:
 		channel = message.channel
-		user_id = message.author.id
 
-		# --- Service health gate ---
 		sd_health = ServiceRegistry.get("sd_backend")
 		if not sd_health.is_available:
 			wait = sd_health.wait_seconds()
-			await draw_msg.edit(
+			await _safe_edit(
+				draw_msg,
 				content=f"Image generation is temporarily unavailable. Please try again in ~{wait:.0f}s."
 			)
 			logging.warning("SD backend unavailable, skipping image generation")
 			return
 
-		# --- Per-user rate limiting (power users bypass) ---
+		bot_name = config["Name"]
+		user_prompt, upscale = extract_user_prompt(message.content, bot_name)
+		if contains_prohibited_minor_content(message.content) or contains_prohibited_minor_content(user_prompt):
+			logging.warning(f"Refused prohibited image request from user {user_id}")
+			await _safe_edit(draw_msg, content=REFUSAL_MESSAGE)
+			return
+
 		is_power_user = hasattr(config, 'is_power_user') and config.is_power_user(user_id)
 		if not is_power_user:
-			rate_limit = getattr(getattr(config, 'video', None), 'rate_limit_per_minute', None) or config.get("VideoRateLimit", 3)
+			rate_limit = _image_rate_limit(config)
 			bucket = _rate_manager.get_user_limiter(user_id, rate_limit)
 			if not bucket.consume(1):
 				wait = _rate_manager.wait_seconds_for_user(user_id, rate_limit)
-				await draw_msg.edit(
+				await _safe_edit(
+					draw_msg,
 					content=f"You're generating images too quickly. Please try again in ~{wait:.0f}s."
 				)
 				logging.info(f"Image rate-limited for user {user_id}")
@@ -52,383 +99,306 @@ async def handle_image_generation(config, message, user_message_histories, bot, 
 
 		async with channel.typing():
 			logging.info(f"Running image generation for message: {message.content}")
-			bot_name = config["Name"]
 			prompt, upscale, additional_instructions = parse_prompt(message.content, bot_name, config)
+			logging.debug("Parsed prompt in handle_image_generation: %s", prompt)
 
-			logging.info("Parsed prompt in handle_image_generation:")
-			logging.debug(prompt)
-
-			# Check and load the current model
 			sd_model_checkpoint = await check_current_model(config, message, draw_msg)
+			if not sd_model_checkpoint:
+				await _safe_edit(draw_msg, content="I couldn't reach the image backend. Please try again later.")
+				logging.error("Model check failed. Skipping image generation.")
+				return
 
-			if sd_model_checkpoint:
-				# Generate response using OpenAI API
-				openai_response = await generate_openai_response(config, user_id, user_message_histories, message, prompt, upscale, additional_instructions)
-				logging.debug(openai_response)
-
-				# Generate image
-				image = await generate_image(config, openai_response, upscale)
-
-				# Send image response
-				await send_image_response(message, image, openai_response, draw_msg, prompt=prompt)
-				sd_health.mark_success()
+			openai_response = await generate_openai_response(
+				config, user_id, user_message_histories, message, prompt, upscale, additional_instructions
+			)
+			final_prompt = normalize_generated_prompt(openai_response)
+			caption = None
+			if is_error_prompt(final_prompt):
+				logging.warning("Prompt expansion failed; falling back to the raw user prompt")
+				final_prompt = user_prompt
+				try:
+					await channel.send("Your image request has been sent without additional processing.")
+				except discord.HTTPException as e:
+					logging.warning(f"Could not send fallback notice: {e}")
 			else:
-				await draw_msg.edit("Failed to fetch the model. Please try again later.")
-				logging.error("Failed to fetch the model. Skipping image generation.")
+				caption = _first_chunk(openai_response)
+
+			if not final_prompt:
+				await _safe_edit(draw_msg, content="Please tell me what you'd like me to draw.")
+				return
+
+			if contains_prohibited_minor_content(final_prompt):
+				logging.warning(f"Refused prohibited expanded image prompt for user {user_id}")
+				await _safe_edit(draw_msg, content=REFUSAL_MESSAGE)
+				return
+
+			image = await generate_image(config, final_prompt, upscale)
+			await send_image_response(message, image, caption, draw_msg)
+	except ProhibitedContentError:
+		logging.warning(f"Refused prohibited image prompt for user {user_id}")
+		await _safe_edit(draw_msg, content=REFUSAL_MESSAGE)
 	except Exception as e:
-		logging.error("An error occurred during image generation: " + str(e))
-		ServiceRegistry.get("sd_backend").mark_failure(str(e))
-		await draw_msg.edit(content="I'm sorry, I was not able to do that for you. Please try again")
-		pass
+		logging.exception(f"An error occurred during image generation: {e}")
+		await _safe_edit(draw_msg, content="I'm sorry, I was not able to do that for you. Please try again")
+
+
+def extract_user_prompt(text, bot_name):
+	"""Strip the command prefix, ``--upscale`` flag and bot name from a request.
+
+	Returns:
+		Tuple of (user_prompt, upscale)
+	"""
+	prompt = re.sub(r'^\s*!(?:draw|send)\b\s*', '', text or "", flags=re.IGNORECASE)
+	upscale = "--upscale" in prompt
+	prompt = prompt.replace("--upscale", "").strip()
+	if bot_name:
+		prompt = re.sub(rf'\b{re.escape(bot_name)}\b', '', prompt, flags=re.IGNORECASE).strip()
+	return prompt, upscale
+
 
 def parse_prompt(prompt, bot_name, config):
+	upscale = False
 	try:
-		# Log the original prompt
-		logging.debug("Original Prompt:")
-		logging.debug(prompt)
-		
-		# Remove "send" and/or "draw" from the prompt
-		# prompt = prompt.replace("send", "").replace("draw", "").strip()
-
-		# Check if "--upscale" is present
-		upscale = "--upscale" in prompt
-
-		# Remove "--upscale" from the prompt
-		prompt = prompt.replace("--upscale", "").strip()
-
-		sd_instruction = config.get("SDOpenAI", "")
-
-		prompt = re.sub(r'\b{}\b'.format(re.escape(bot_name)), '', prompt, flags=re.IGNORECASE).strip()
+		logging.debug("Original Prompt: %s", prompt)
+		prompt, upscale = extract_user_prompt(prompt, bot_name)
 		logging.debug("Prompt after removing bot's name: %s", prompt)
 
-		logging.info("Prompt parsed successfully.")
-
-		# Prepend SD instruction as plain text so the LLM receives it as natural context
+		sd_instruction = config.get("SDOpenAI", "")
 		if sd_instruction:
 			prompt = sd_instruction + prompt
 
-		logging.info(prompt)
+		logging.info("Prompt parsed successfully.")
 		return prompt, upscale, []
 	except Exception as e:
 		logging.error("An error occurred during prompt parsing: " + str(e))
-		return "", upscale, []  # Return an empty list for additional_instructions
+		return "", upscale, []
 
 
 async def generate_openai_response(config, user_id, user_message_histories, message, prompt, upscale, additional_instructions):
+	"""Ask the LLM to expand the user's request into an SD prompt.
+
+	Returns:
+		The response chunks, or None if expansion failed.
+	"""
 	try:
-		# Check if prompt contains NSFW content
-		prompt_text = str(prompt) if prompt else ""
-		is_nsfw = detect_uncensored_content(prompt_text)
-		
-		if is_nsfw:
-			logging.info("Explicit content detected in image prompt — routing to uncensored model for SD prompt generation")
-			# Create a copy of config to avoid modifying the original
-			config_copy = copy.deepcopy(config)
-			# Get uncensored model from config or use default
-			router_config = config.get("model_router")
-			# model_router may be a ModelRouterConfig Pydantic object or a plain dict
-			if hasattr(router_config, 'uncensored_model'):
-				uncensored_model = router_config.uncensored_model or "venice/venice-uncensored-role-play"
-			elif isinstance(router_config, dict):
-				uncensored_model = router_config.get("uncensored_model", "venice/venice-uncensored-role-play")
-			else:
-				uncensored_model = "venice/venice-uncensored-role-play"
-			# Force use of uncensored model for SD prompt generation
-			config_copy["OpenClawmodel"] = uncensored_model
-			config_copy["OpenClawAgent"] = ""  # Use default agent
-			config_copy["_nsfw_mode"] = True  # Signal to system prompt builder
-			use_config = config_copy
-		else:
-			use_config = config
-		
-		# Construct the message for generate_response
-		message_dict = {'role': 'user', 'content': message.content} if message else None  # Create the message dictionary
-		
-		# Generate response using OpenAI API with additional instructions
-		response = await generate_response(use_config, user_id, message.author.display_name, user_message_histories, message,additional_instructions=additional_instructions, prompt=prompt)
-		logging.info("OpenAI response generated successfully in generate_openai_response.")
-		logging.debug(response)
-		
+		display_name = message.author.display_name if message else str(user_id)
+		response = await generate_response(
+			config, user_id, display_name, user_message_histories, message,
+			additional_instructions=additional_instructions, prompt=prompt
+		)
+		logging.debug("Prompt expansion response: %s", response)
 		return response
 	except Exception as e:
 		logging.error("An error occurred during OpenAI response generation in generate_openai_response: " + str(e))
-		if message:
-			await message.channel.send("Your image request has been sent without additional processing.")
 		return None
+
+
+def _first_chunk(response):
+	if not response:
+		return None
+	if isinstance(response, str):
+		return response
+	if isinstance(response, list):
+		return str(response[0]) if response[0] is not None else None
+	return str(response)
+
+
+def normalize_generated_prompt(response):
+	"""Normalize LLM prompt output into a single prompt string."""
+	if response is None:
+		return None
+
+	if isinstance(response, str):
+		return response.strip()
+
+	if isinstance(response, list):
+		parts = [str(part).strip() for part in response if part is not None and str(part).strip()]
+		return " ".join(parts).strip()
+
+	return str(response).strip()
+
+
+def is_error_prompt(prompt_text):
+	"""Return True when a generated prompt is missing or clearly an upstream error message."""
+	if not prompt_text:
+		return True
+
+	return prompt_text.lower().startswith(_ERROR_PROMPT_PREFIXES)
 
 
 async def generate_image(config, prompt, upscale):
 	try:
-		image = await stable_diffusion_generate_image(config, prompt, upscale=upscale)
+		normalized_prompt = normalize_generated_prompt(prompt)
+		if is_error_prompt(normalized_prompt):
+			raise ValueError(f"Invalid SD prompt generated: {normalized_prompt}")
+
+		image = await stable_diffusion_generate_image(config, normalized_prompt, upscale=upscale)
 		if image is None:
 			raise ValueError("Failed to generate image in generate_image.")
 		logging.info("Image generated successfully in generate_image.")
 		return image
 	except Exception as e:
 		logging.error("An error occurred during image generation in generate_image: " + str(e))
-		raise  # Re-raise the exception to propagate it back to the caller
+		raise
+
+
+def _upload_limit_bytes(message):
+	guild = getattr(message, "guild", None)
+	limit = getattr(guild, "filesize_limit", None) or DEFAULT_UPLOAD_LIMIT_BYTES
+	return max(1024 * 1024, limit - _UPLOAD_SAFETY_MARGIN_BYTES)
+
+
+def encode_image_for_upload(image, max_bytes):
+	"""Encode an image so it fits under ``max_bytes``.
+
+	Tries PNG first, then progressively smaller JPEGs.
+
+	Returns:
+		Tuple of (bytes, filename)
+
+	Raises:
+		ValueError: If the image cannot be made small enough.
+	"""
+	buf = io.BytesIO()
+	image.save(buf, format='PNG')
+	if buf.tell() <= max_bytes:
+		return buf.getvalue(), 'output.png'
+
+	rgb = image.convert('RGB')
+	for scale in (1.0, 0.75, 0.5, 0.35, 0.25):
+		candidate = rgb
+		if scale != 1.0:
+			size = (max(1, int(rgb.width * scale)), max(1, int(rgb.height * scale)))
+			candidate = rgb.resize(size, Image.Resampling.LANCZOS)
+		buf = io.BytesIO()
+		candidate.save(buf, format='JPEG', quality=90, optimize=True)
+		if buf.tell() <= max_bytes:
+			logging.info(f"Image re-encoded as JPEG at scale {scale} to fit upload limit")
+			return buf.getvalue(), 'output.jpg'
+
+	raise ValueError("Generated image is too large to upload to Discord")
 
 
 async def send_image_response(message, image, openai_response, draw_msg, prompt=""):
 	try:
-		if openai_response:
-			prompt += " " + " ".join(openai_response)
-			logging.debug("OpenAi Prompt in send_image_response: %s", prompt)
-
 		if image is None:
 			raise ValueError("Image object is NoneType in send_image_response.")
 
-		image_bytes = io.BytesIO()
-		image.save(image_bytes, format='PNG')
-		image_bytes.seek(0)
-		file = discord.File(image_bytes, filename='output.png')
+		data, filename = await asyncio.to_thread(encode_image_for_upload, image, _upload_limit_bytes(message))
+		file = discord.File(io.BytesIO(data), filename=filename)
 
-		if openai_response:
-			if isinstance(message.channel, discord.DMChannel):
-				await draw_msg.add_files(file)
-				await draw_msg.edit(content=openai_response[0])
-				# await message.author.send(openai_response[0])
-			else:
-				await draw_msg.add_files(file)
-				await draw_msg.edit(content=openai_response[0])
-				# await message.channel.send(openai_response[0])
-		else:
-			if isinstance(message.channel, discord.DMChannel):
-				await draw_msg.add_files(file)
-				await draw_msg.edit(content=[])
-			else:
-				await draw_msg.add_files(file)
-				await draw_msg.edit(content=[])
+		caption = _first_chunk(openai_response)
+		await draw_msg.edit(content=caption[:2000] if caption else None, attachments=[file])
 		logging.info("Image response sent successfully in send_image_response.")
 	except Exception as e:
 		logging.error("An error occurred during sending image response in send_image_response: " + str(e))
-		raise  # Re-raise the exception to propagate it back
+		raise
 
 
-# Generate image using Stable Diffusion API
-async def stable_diffusion_generate_image(config, prompt, upscale):
+async def _load_cached_image(prompt, cache_params):
+	from core.image_cache import image_cache
+
+	cached_path = await asyncio.to_thread(image_cache.get_cached_image, prompt, cache_params)
+	if not cached_path:
+		return None
+
+	def _load():
+		with Image.open(cached_path) as im:
+			im.load()
+			return im.copy()
+
+	try:
+		return await asyncio.to_thread(_load)
+	except (OSError, ValueError) as e:
+		logging.warning(f"Ignoring unreadable cached image {cached_path}: {e}")
+		return None
+
+
+async def _save_cached_image(image, prompt, cache_params):
+	from core.image_cache import image_cache
+
+	try:
+		await asyncio.to_thread(image_cache.save_to_cache, image, prompt, cache_params)
+	except Exception as e:
+		logging.warning(f"Failed to cache generated image: {e}")
+
+
+async def _generate_with_backend(adapter, json_payload):
+	"""Run the backend request, recording health and tracing for it."""
+	sd_health = ServiceRegistry.get("sd_backend")
+	span_id = tracer.start_span("sd_backend_request", "image_gen", attributes={"backend": adapter.name})
+	status, error = SpanStatus.SUCCESS, None
+	try:
+		ssl_context = SSLConfigManager.get_ssl_context(adapter.get_base_url())
+		logging.info(f"JSON Payload complete, Making API Call to {adapter.name} backend.")
+		async with aiohttp.ClientSession() as session:
+			image = await adapter.generate_image(
+				session, json_payload, ssl=ssl_context, timeout_seconds=DEFAULT_GENERATION_TIMEOUT
+			)
+		if image is None:
+			raise ImageBackendError(f"{adapter.name} returned no image")
+		sd_health.mark_success()
+		return image
+	except Exception as e:
+		status, error = SpanStatus.ERROR, str(e)
+		sd_health.mark_failure(str(e))
+		raise
+	finally:
+		tracer.end_span(span_id, status, error)
+
+
+async def stable_diffusion_generate_image(config, prompt, upscale, seed=None):
 	"""
 	Generate image using the configured backend with tracing.
-	
-	Supports Automatic1111, ComfyUI, and InvokeAI backends.
+
+	Supports Automatic1111, ComfyUI, and InvokeAI backends. Results are cached
+	only when ``seed`` is a fixed non-negative value, since otherwise the
+	backend output is not reproducible.
+
+	Raises:
+		ProhibitedContentError: If the prompt is refused by the safety filter.
 	"""
-	span_id = tracer.start_span("sd_generate_image", "image_gen", 
-	                            attributes={"backend": config.get("SDBackend", "unknown"), 
+	if contains_prohibited_minor_content(prompt if isinstance(prompt, str) else str(prompt)):
+		raise ProhibitedContentError("Prompt refused by safety filter")
+
+	span_id = tracer.start_span("sd_generate_image", "image_gen",
+	                            attributes={"backend": config.get("SDBackend", "unknown"),
 	                                       "upscale": upscale})
-	
+	status, error = SpanStatus.SUCCESS, None
 	try:
-		tracer.add_event("creating_adapter")
 		adapter = create_adapter_from_config(config)
 		tracer.add_attribute("actual_backend", adapter.name)
-		
+
 		formatter = PromptFormatter(adapter)
-		
-		tracer.add_event("formatting_prompt")
-		json_payload = formatter.format_prompt(prompt, upscale=upscale)
-		
+		format_kwargs = {"seed": seed} if seed is not None else {}
+		json_payload = formatter.format_prompt(prompt, upscale=upscale, **format_kwargs)
 		if not json_payload:
 			raise ValueError("Failed to prepare JSON payload")
-		
-		tracer.add_event("sending_request", {"backend": adapter.name})
-		logging.info(f"JSON Payload complete, Making API Call to {adapter.name} backend.")
-		
-		# Handle different backend types
-		if isinstance(adapter, ComfyUIAdapter):
-			tracer.add_event("using_comfyui_workflow")
-			image = await _generate_image_comfyui(adapter, config, json_payload)
-		elif isinstance(adapter, InvokeAIAdapter):
-			tracer.add_event("using_invokeai")
-			image = await _generate_image_invokeai(adapter, config, json_payload)
-		else:
-			tracer.add_event("using_automatic1111")
-			response = await _make_api_call_automatic1111(adapter, config, json_payload)
-			if response:
-				image = adapter.process_response(response)
-			else:
-				raise ValueError("Failed to get response from API")
-		
+
+		cache_params = None
+		if seed is not None and seed >= 0:
+			cache_params = adapter.get_cache_params(json_payload)
+
+		image = None
+		if cache_params is not None:
+			image = await _load_cached_image(prompt, cache_params)
+			if image is not None:
+				tracer.add_event("cache_hit")
+
 		if image is None:
-			raise ValueError("Failed to generate image")
-		
-		tracer.add_event("image_generated", {"size": image.size if image else None})
-		tracer.end_span(span_id, SpanStatus.SUCCESS)
+			image = await _generate_with_backend(adapter, json_payload)
+			if cache_params is not None:
+				await _save_cached_image(image, prompt, cache_params)
+
+		tracer.add_event("image_generated", {"width": image.width, "height": image.height})
 		return image
-		
+
 	except Exception as e:
-		tracer.add_event("generation_error", {"error": str(e)})
-		tracer.end_span(span_id, SpanStatus.ERROR, str(e))
+		status, error = SpanStatus.ERROR, str(e)
 		logging.error("An error occurred during image generation in stable_diffusion_generate_image: " + str(e))
 		raise
-
-
-async def _make_api_call_automatic1111(adapter, config, json_payload):
-	"""
-	Make API call for Automatic1111-style backends.
-	
-	Args:
-		adapter: The image generation adapter
-		config: Configuration dictionary
-		json_payload: The payload to send
-		
-	Returns:
-		API response dictionary or None on error
-	"""
-	try:
-		async with aiohttp.ClientSession() as session:
-			url = adapter.get_generation_endpoint()
-			ssl_context = SSLConfigManager.get_ssl_context(url)
-			
-			logging.info(f"Sending request to {url}")
-			async with session.post(url=url, json=json_payload, ssl=ssl_context, timeout=aiohttp.ClientTimeout(total=300)) as response:
-				response.raise_for_status()
-				return await response.json()
-					
-	except aiohttp.ClientError as e:
-		logging.error(f"HTTP error occurred: {e}")
-		ServiceRegistry.get("sd_backend").mark_failure(str(e))
-		return None
-	except asyncio.TimeoutError:
-		logging.error("Timeout waiting for image generation")
-		ServiceRegistry.get("sd_backend").mark_failure("timeout")
-		return None
-	except Exception as e:
-		logging.error(f"An error occurred: {e}")
-		return None
-
-
-async def _generate_image_comfyui(adapter, config, json_payload):
-	"""
-	Generate image using ComfyUI's async workflow system with tracing.
-	"""
-	span_id = tracer.start_span("comfyui_generate", "comfyui",
-	                            attributes={"base_url": adapter.get_base_url()})
-	
-	import aiohttp
-	
-	base_url = adapter.get_base_url()
-	ssl_context = SSLConfigManager.get_ssl_context(base_url)
-	
-	try:
-		async with aiohttp.ClientSession() as session:
-			# Step 1: Queue the prompt
-			prompt_url = adapter.get_generation_endpoint()
-			tracer.add_event("queueing_prompt", {"url": prompt_url})
-			logging.info(f"Queueing ComfyUI workflow at {prompt_url}")
-			
-			async with session.post(prompt_url, json=json_payload, ssl=ssl_context) as response:
-				response.raise_for_status()
-				queue_response = await response.json()
-				
-			prompt_id = queue_response.get("prompt_id")
-			if not prompt_id:
-				raise ValueError("No prompt_id returned from ComfyUI")
-			
-			tracer.add_attribute("prompt_id", prompt_id)
-			tracer.add_event("prompt_queued", {"prompt_id": prompt_id})
-			logging.info(f"ComfyUI workflow queued with prompt_id: {prompt_id}")
-			
-			# Step 2: Poll for completion
-			history_url = adapter.get_history_endpoint(prompt_id)
-			tracer.add_event("polling_for_completion", {"max_attempts": 300})
-			
-			poll_span = tracer.start_span("comfyui_poll", "comfyui", parent_id=span_id)
-			max_attempts = 300
-			
-			for attempt in range(max_attempts):
-				await asyncio.sleep(1)
-				
-				async with session.get(history_url, ssl=ssl_context) as response:
-					if response.status == 200:
-						history = await response.json()
-						
-						if prompt_id in history:
-							tracer.add_event("workflow_completed", {"attempts": attempt + 1})
-							logging.info(f"ComfyUI workflow completed after {attempt + 1} seconds")
-							result = history[prompt_id]
-							break
-			else:
-				tracer.end_span(poll_span, SpanStatus.ERROR, "Timeout")
-				raise TimeoutError("ComfyUI workflow timed out")
-			
-			tracer.end_span(poll_span)
-			
-			# Step 3: Extract and fetch the image
-			fetch_span = tracer.start_span("comfyui_fetch_image", "comfyui", parent_id=span_id)
-			
-			outputs = result.get("outputs", {})
-			if not outputs:
-				raise ValueError("No outputs in ComfyUI result")
-			
-			# Find the saved image node
-			image_filename = None
-			image_subfolder = ""
-			
-			for node_id, node_output in outputs.items():
-				if "images" in node_output:
-					for image_info in node_output["images"]:
-						image_filename = image_info.get("filename")
-						image_subfolder = image_info.get("subfolder", "")
-						break
-					if image_filename:
-						break
-			
-			if not image_filename:
-				raise ValueError("No image found in ComfyUI outputs")
-			
-			tracer.add_attribute("image_filename", image_filename)
-			
-			# Step 4: Fetch the image
-			image_url = adapter.get_image_endpoint(image_filename, image_subfolder)
-			logging.info(f"Fetching ComfyUI result image from {image_url}")
-			
-			async with session.get(image_url, ssl=ssl_context) as response:
-				response.raise_for_status()
-				image_data = await response.read()
-				image = Image.open(io.BytesIO(image_data))
-				
-			tracer.add_event("image_fetched", {"size_bytes": len(image_data)})
-			tracer.end_span(fetch_span)
-			tracer.end_span(span_id, SpanStatus.SUCCESS)
-			
-			return image
-			
-	except Exception as e:
-		tracer.add_event("comfyui_error", {"error": str(e)})
-		tracer.end_span(span_id, SpanStatus.ERROR, str(e))
-		raise
-
-
-async def _generate_image_invokeai(adapter, config, json_payload):
-	"""
-	Generate image using InvokeAI API.
-	
-	InvokeAI can work in two modes:
-	1. Direct generation via /api/v1/images/generate
-	2. Session-based generation for more complex workflows
-	
-	This function uses the direct generation approach.
-	
-	Args:
-		adapter: InvokeAIAdapter instance
-		config: Configuration dictionary
-		json_payload: Generation payload
-		
-	Returns:
-		PIL Image object
-	"""
-	try:
-		# Use the standard API call
-		response = await _make_api_call_automatic1111(adapter, config, json_payload)
-		
-		if not response:
-			raise ValueError("No response from InvokeAI API")
-		
-		# Process the response
-		return adapter.process_response(response)
-		
-	except Exception as e:
-		logging.error(f"InvokeAI generation failed: {e}")
-		raise
+	finally:
+		tracer.end_span(span_id, status, error)
 
 
 async def make_api_call_with_adapter(adapter, config, json_payload):
@@ -447,11 +417,13 @@ async def make_api_call_with_adapter(adapter, config, json_payload):
 		async with aiohttp.ClientSession() as session:
 			url = adapter.get_generation_endpoint()
 			ssl_context = SSLConfigManager.get_ssl_context(url)
-			
-			async with session.post(url=url, json=json_payload, ssl=ssl_context) as response:
+
+			async with session.post(
+				url=url, json=json_payload, **request_kwargs(ssl_context, DEFAULT_GENERATION_TIMEOUT)
+			) as response:
 				response.raise_for_status()
 				return await response.json()
-	except aiohttp.ClientError as e:
+	except (aiohttp.ClientError, asyncio.TimeoutError) as e:
 		logging.error(f"HTTP error occurred: {e}")
 		return None
 	except Exception as e:
@@ -459,28 +431,30 @@ async def make_api_call_with_adapter(adapter, config, json_payload):
 		return None
 
 
-async def fetch_options(config):
+async def fetch_options(config, adapter=None):
 	"""
 	Fetch options from the configured backend.
 	
 	Args:
 		config: Configuration dictionary
+		adapter: Optional pre-built adapter
 		
 	Returns:
 		Options dictionary from the backend
 	"""
+	url = None
 	try:
-		adapter = create_adapter_from_config(config)
-		
+		adapter = adapter or create_adapter_from_config(config)
+		url = adapter.get_options_endpoint()
+		ssl_context = SSLConfigManager.get_ssl_context(url)
+
 		async with aiohttp.ClientSession() as session:
-			url = adapter.get_options_endpoint()
-			ssl_context = SSLConfigManager.get_ssl_context(url)
-			async with session.get(url, ssl=ssl_context) as response:
+			async with session.get(url, **request_kwargs(ssl_context, _OPTIONS_TIMEOUT)) as response:
 				response.raise_for_status()
 				options = await response.json()
 				logging.info(f"Options fetched successfully from {adapter.name} backend.")
 				return options
-	except aiohttp.ClientError as e:
+	except (aiohttp.ClientError, asyncio.TimeoutError) as e:
 		logging.error(f"HTTP error occurred: {e}, url={url}")
 		raise
 	except Exception as e:
@@ -498,66 +472,56 @@ async def check_current_model(config, message, draw_msg):
 		draw_msg: Message to edit for status updates
 		
 	Returns:
-		Tuple of (current_model, configured_model) or None on error
+		Tuple of (current_model, configured_model), or None if the backend
+		could not be queried or the model switch failed
 	"""
+	configured_model_checkpoint = config.get("SDmodel")
 	try:
 		adapter = create_adapter_from_config(config)
-		
-		# Skip model checking for backends that don't have global model state
-		if isinstance(adapter, ComfyUIAdapter):
-			logging.info("ComfyUI backend detected - skipping global model check (model specified per-workflow)")
-			configured_model = config.get("SDmodel")
-			return configured_model, configured_model
-		
-		options = await fetch_options(config)
-		
-		# Use adapter to parse current model
+
+		json_payload = adapter.create_model_switch_payload(configured_model_checkpoint or "")
+		if not json_payload:
+			logging.info(f"{adapter.name} backend has no global model state - skipping model check")
+			return configured_model_checkpoint, configured_model_checkpoint
+
+		options = await fetch_options(config, adapter)
 		sd_model_checkpoint = adapter.parse_current_model(options)
-		configured_model_checkpoint = config.get("SDmodel")
-		
+
 		if sd_model_checkpoint is None:
 			logging.warning("Could not parse current model from options")
-			# Return configured model to allow generation to proceed
 			return configured_model_checkpoint, configured_model_checkpoint
-		
-		if sd_model_checkpoint != configured_model_checkpoint:
-			logging.warning("Loaded model does not match configured model.")
-			if message:
-				logging.warning("Sending message to notify about model mismatch...")
-				if isinstance(message.channel, discord.DMChannel):
-					await draw_msg.edit(content=draw_msg.content + "\n" + "Please wait, switching models...")
-				else:
-					await draw_msg.edit(content=draw_msg.content + "\n" + "It may take me a bit of time to do that. Please be patient")
-			
-			# Create model switch payload using adapter
-			json_payload = adapter.create_model_switch_payload(configured_model_checkpoint)
-			
-			# Skip if adapter returns empty payload (backend doesn't support model switching)
-			if not json_payload:
-				logging.info(f"{adapter.name} backend does not support global model switching")
-				return configured_model_checkpoint, configured_model_checkpoint
-			
-			# Send the POST request to load the model
-			async with aiohttp.ClientSession() as session:
-				ssl_context = SSLConfigManager.get_ssl_context(adapter.get_base_url())
-				async with session.post(
-					url=adapter.get_options_endpoint(), 
-					json=json_payload, 
-					timeout=aiohttp.ClientTimeout(total=120),
-					ssl=ssl_context
-				) as response:
-					response.raise_for_status()
-					logging.info(f"Model loaded successfully on {adapter.name} backend.")
-		else:
+
+		if not configured_model_checkpoint or adapter.models_match(sd_model_checkpoint, configured_model_checkpoint):
 			logging.info("Loaded model matches configured model.")
-		
-		return sd_model_checkpoint, configured_model_checkpoint
-			
+			return sd_model_checkpoint, configured_model_checkpoint or sd_model_checkpoint
+
+		logging.warning(
+			f"Loaded model '{sd_model_checkpoint}' does not match configured model "
+			f"'{configured_model_checkpoint}'."
+		)
+		if message and draw_msg is not None:
+			if isinstance(message.channel, discord.DMChannel):
+				note = "Please wait, switching models..."
+			else:
+				note = "It may take me a bit of time to do that. Please be patient"
+			await _safe_edit(draw_msg, content=f"{draw_msg.content or ''}\n{note}"[:2000])
+
+		async with aiohttp.ClientSession() as session:
+			ssl_context = SSLConfigManager.get_ssl_context(adapter.get_base_url())
+			async with session.post(
+				url=adapter.get_options_endpoint(),
+				json=json_payload,
+				**request_kwargs(ssl_context, _MODEL_SWITCH_TIMEOUT)
+			) as response:
+				response.raise_for_status()
+				logging.info(f"Model loaded successfully on {adapter.name} backend.")
+
+		return configured_model_checkpoint, configured_model_checkpoint
+
 	except Exception as e:
 		logging.error(f"An error occurred in check_current_model: {e}")
-		# Return configured model to allow generation to proceed despite error
-		configured_model = config.get("SDmodel")
-		return configured_model, configured_model
+		ServiceRegistry.get("sd_backend").mark_failure(str(e))
+		return None
 
 
 async def check_models(config):
@@ -571,24 +535,22 @@ async def check_models(config):
 		List of available model names
 	"""
 	adapter = create_adapter_from_config(config)
-	
+
 	async def fetch_models():
 		async with aiohttp.ClientSession() as session:
-			# Refresh checkpoints if supported
 			refresh_url = adapter.get_refresh_models_endpoint()
 			if refresh_url:
 				try:
 					ssl_context = SSLConfigManager.get_ssl_context(refresh_url)
-					async with session.post(refresh_url, ssl=ssl_context) as response:
+					async with session.post(refresh_url, **request_kwargs(ssl_context, _OPTIONS_TIMEOUT)) as response:
 						response.raise_for_status()
 						logging.info("Refreshed checkpoints")
 				except Exception as e:
 					logging.warning(f"Could not refresh checkpoints: {e}")
-			
-			# Fetch models
+
 			url = adapter.get_models_endpoint()
 			ssl_context = SSLConfigManager.get_ssl_context(url)
-			async with session.get(url, ssl=ssl_context) as response:
+			async with session.get(url, **request_kwargs(ssl_context, _OPTIONS_TIMEOUT)) as response:
 				response.raise_for_status()
 				available_models_data = await response.json()
 				logging.info("Models fetched successfully.")
@@ -596,7 +558,6 @@ async def check_models(config):
 
 	try:
 		available_models_data = await fetch_models()
-		# Use adapter to parse models list
 		available_models = adapter.parse_models_list(available_models_data)
 		return available_models
 	except Exception as e:
@@ -609,7 +570,7 @@ async def print_available_models(config,message):
 	available_models = await check_models(config)
 	if available_models:
 		models_available = "\n".join(available_models)
-		await message.channel.send(f"Here are the available models:\n{models_available}")
+		await message.channel.send(f"Here are the available models:\n{models_available}"[:2000])
 	else:
 		await message.channel.send("Sorry there are no models available.")
 
@@ -632,11 +593,9 @@ def prepare_json_payload(config, prompt, upscale):
 		Dictionary containing the API payload
 	"""
 	try:
-		from integrations.image_generation import create_adapter_from_config, PromptFormatter
-		
 		adapter = create_adapter_from_config(config)
 		formatter = PromptFormatter(adapter)
-		
+
 		return formatter.format_prompt(prompt, upscale=upscale)
 	except Exception as e:
 		error_message = f"An error occurred while preparing JSON payload: {str(e)}"
@@ -681,25 +640,18 @@ def process_response(response, adapter=None):
 		PIL Image object or None on error
 	"""
 	try:
-		# If adapter is provided, use its process_response method
 		if adapter is not None:
 			return adapter.process_response(response)
-		
-		# Try to auto-detect the response format
-		if "images" in response and isinstance(response["images"], list):
-			# Automatic1111 or InvokeAI format with base64 images
-			image_data = base64.b64decode(response["images"][0])
-			image = Image.open(io.BytesIO(image_data))
+
+		if "images" in response and isinstance(response["images"], list) and response["images"]:
+			image = decode_base64_image(response["images"][0])
 			logging.debug("Image processed successfully (base64 format).")
 			return image
 		elif "prompt_id" in response:
-			# ComfyUI format - requires separate image fetching
-			logging.warning("ComfyUI response detected but separate image fetching required. Use _generate_image_comfyui().")
+			logging.warning("ComfyUI response detected but separate image fetching required. Use ComfyUIAdapter.generate_image().")
 			return None
 		elif "image" in response:
-			# Direct base64 image
-			image_data = base64.b64decode(response["image"])
-			image = Image.open(io.BytesIO(image_data))
+			image = decode_base64_image(response["image"])
 			logging.debug("Image processed successfully (direct base64 format).")
 			return image
 		else:
