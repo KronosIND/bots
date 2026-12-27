@@ -101,5 +101,4 @@ jobs:
 
     - name: Run integration tests
       run: |
-        pytest tests/integration -v --tb=short -m "integration" || true
-      continue-on-error: true
+        pytest tests/integration -v --tb=short -m "integration"
