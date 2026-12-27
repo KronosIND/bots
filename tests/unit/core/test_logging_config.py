@@ -36,6 +36,7 @@ class TestJSONFormatter:
             msg="Test message",
             args=(),
             exc_info=None,
+            func="<module>",
         )
         
         formatted = formatter.format(record)
@@ -335,8 +336,8 @@ class TestSetupLogging:
         content = log_file.read_text()
         
         assert "Test log message" in content
-        # Should be JSON formatted
-        parsed = json.loads(content.strip())
+        # Should be JSON formatted (the first line is setup_logging's own message)
+        parsed = json.loads(content.strip().split("\n")[-1])
         assert parsed["message"] == "Test log message"
 
 
@@ -391,7 +392,8 @@ class TestLoggingIntegration:
         log_file = temp_logs_dir / "jennifer.log"
         lines = log_file.read_text().strip().split("\n")
         
-        assert len(lines) == 3
+        # setup_logging writes its own line first
+        assert len(lines) == 4
         
         # Verify each line is valid JSON
         for line in lines:
@@ -413,7 +415,7 @@ class TestLoggingIntegration:
         
         log_file = temp_logs_dir / "jennifer.log"
         content = log_file.read_text()
-        parsed = json.loads(content.strip())
+        parsed = json.loads(content.strip().split("\n")[-1])
         
         assert parsed["level"] == "ERROR"
         assert "An error occurred" in parsed["message"]
@@ -437,7 +439,7 @@ class TestLoggingIntegration:
         
         log_file = temp_logs_dir / "jennifer.log"
         content = log_file.read_text()
-        parsed = json.loads(content.strip())
+        parsed = json.loads(content.strip().split("\n")[-1])
         
         assert parsed["user_id"] == 12345
         assert parsed["command"] == "!draw"
