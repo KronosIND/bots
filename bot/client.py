@@ -23,9 +23,6 @@ from bot.commands.handlers import (
     handle_command,
     handle_messages as process_message,
     active_users,
-    image_queue as global_image_queue,
-    video_queue as global_video_queue,
-    message_queue as global_message_queue,
 )
 from bot.commands.music import cleanup_empty_voice_channels
 
@@ -57,7 +54,6 @@ class JenniferBot(discord.AutoShardedClient):
         self.message_queue: PersistentQueue = self.task_manager.get_queue("message")
 
         # Set global references for command handlers
-        global global_image_queue, global_video_queue, global_message_queue
         import bot.commands.handlers as handlers
         handlers.image_queue = self.image_queue
         handlers.video_queue = self.video_queue
