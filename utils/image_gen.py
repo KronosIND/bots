@@ -10,7 +10,9 @@ from utils.utility_functions import (
     generate_response,
     try_generate_response,
 )
+from utils import content_safety
 from utils.model_router import detect_uncensored_content
+from utils.sanitization import contains_prohibited_minor_content
 from PIL import Image
 from utils.ssl_config import SSLConfigManager
 from integrations.image_generation import create_adapter_from_config, PromptFormatter, ComfyUIAdapter, InvokeAIAdapter
@@ -26,6 +28,10 @@ async def handle_image_generation(config, message, user_message_histories, bot, 
 	try:
 		channel = message.channel
 		user_id = message.author.id
+
+		if contains_prohibited_minor_content(message.content):
+			await draw_msg.edit(content=content_safety.REFUSAL_MESSAGE)
+			return
 
 		# --- Service health gate ---
 		sd_health = ServiceRegistry.get("sd_backend")
@@ -65,9 +71,13 @@ async def handle_image_generation(config, message, user_message_histories, bot, 
 				# Generate response using OpenAI API
 				openai_response = await generate_openai_response(config, user_id, user_message_histories, message, prompt, upscale, additional_instructions)
 				logging.debug(openai_response)
+				if openai_response == [content_safety.REFUSAL_MESSAGE]:
+					raise content_safety.ContentRefused()
 
-				# Generate image
-				image = await generate_image(config, openai_response, upscale)
+				# Generate image. The conversation goes along so the prompt is judged in context.
+				history = list((user_message_histories or {}).get(str(user_id), []))
+				history.append({'role': 'user', 'content': message.content})
+				image = await generate_image(config, openai_response, upscale, history=history)
 
 				# Send image response
 				await send_image_response(message, image, openai_response, draw_msg, prompt=prompt)
@@ -75,6 +85,8 @@ async def handle_image_generation(config, message, user_message_histories, bot, 
 			else:
 				await draw_msg.edit("Failed to fetch the model. Please try again later.")
 				logging.error("Failed to fetch the model. Skipping image generation.")
+	except content_safety.ContentRefused as refusal:
+		await draw_msg.edit(content=str(refusal))
 	except Exception as e:
 		logging.error("An error occurred during image generation: " + str(e))
 		ServiceRegistry.get("sd_backend").mark_failure(str(e))
@@ -136,7 +148,6 @@ async def generate_openai_response(config, user_id, user_message_histories, mess
 			# Force use of uncensored model for SD prompt generation
 			config_copy["OpenClawmodel"] = uncensored_model
 			config_copy["OpenClawAgent"] = ""  # Use default agent
-			config_copy["_nsfw_mode"] = True  # Signal to system prompt builder
 			use_config = config_copy
 		else:
 			use_config = config
@@ -157,9 +168,9 @@ async def generate_openai_response(config, user_id, user_message_histories, mess
 		return None
 
 
-async def generate_image(config, prompt, upscale):
+async def generate_image(config, prompt, upscale, history=None):
 	try:
-		image = await stable_diffusion_generate_image(config, prompt, upscale=upscale)
+		image = await stable_diffusion_generate_image(config, prompt, upscale=upscale, history=history)
 		if image is None:
 			raise ValueError("Failed to generate image in generate_image.")
 		logging.info("Image generated successfully in generate_image.")
@@ -206,12 +217,18 @@ async def send_image_response(message, image, openai_response, draw_msg, prompt=
 
 
 # Generate image using Stable Diffusion API
-async def stable_diffusion_generate_image(config, prompt, upscale):
+async def stable_diffusion_generate_image(config, prompt, upscale, history=None):
 	"""
 	Generate image using the configured backend with tracing.
 	
 	Supports Automatic1111, ComfyUI, and InvokeAI backends.
+	Raises ContentRefused if content_safety refuses the full prompt.
 	"""
+	full_prompt = " ".join(
+		part for part in (str(config.get("SDPositivePrompt") or ""), content_safety.as_text(prompt)) if part.strip()
+	)
+	await content_safety.ensure_allowed(full_prompt, content_safety.IMAGE, history=history)
+
 	span_id = tracer.start_span("sd_generate_image", "image_gen", 
 	                            attributes={"backend": config.get("SDBackend", "unknown"), 
 	                                       "upscale": upscale})
@@ -431,34 +448,6 @@ async def _generate_image_invokeai(adapter, config, json_payload):
 		raise
 
 
-async def make_api_call_with_adapter(adapter, config, json_payload):
-	"""
-	Make API call using the adapter's endpoint configuration.
-	
-	Args:
-		adapter: The image generation adapter
-		config: Configuration dictionary
-		json_payload: The payload to send
-		
-	Returns:
-		API response dictionary or None on error
-	"""
-	try:
-		async with aiohttp.ClientSession() as session:
-			url = adapter.get_generation_endpoint()
-			ssl_context = SSLConfigManager.get_ssl_context(url)
-			
-			async with session.post(url=url, json=json_payload, ssl=ssl_context) as response:
-				response.raise_for_status()
-				return await response.json()
-	except aiohttp.ClientError as e:
-		logging.error(f"HTTP error occurred: {e}")
-		return None
-	except Exception as e:
-		logging.error(f"An error occurred: {e}")
-		return None
-
-
 async def fetch_options(config):
 	"""
 	Fetch options from the configured backend.
@@ -642,30 +631,6 @@ def prepare_json_payload(config, prompt, upscale):
 		error_message = f"An error occurred while preparing JSON payload: {str(e)}"
 		logging.error(error_message)
 		raise RuntimeError(error_message) from e
-
-
-# Legacy function - kept for backward compatibility
-# Use make_api_call_with_adapter() instead for new code
-async def make_api_call(config, json_payload):
-	"""
-	Make API call to generate image (legacy function).
-	
-	This function is kept for backward compatibility.
-	New code should use make_api_call_with_adapter() instead.
-	
-	Args:
-		config: Configuration dictionary
-		json_payload: The payload to send
-		
-	Returns:
-		API response dictionary or None on error
-	"""
-	try:
-		adapter = create_adapter_from_config(config)
-		return await make_api_call_with_adapter(adapter, config, json_payload)
-	except Exception as e:
-		logging.error(f"An error occurred in make_api_call: {e}")
-		return None
 
 
 def process_response(response, adapter=None):

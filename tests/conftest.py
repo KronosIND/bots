@@ -48,6 +48,22 @@ def restore_root_logging():
 
 
 # =============================================================================
+# Content Safety
+# =============================================================================
+
+@pytest.fixture(autouse=True)
+def meaning_check(monkeypatch):
+    """Stand in for the model behind content_safety. Allows everything until told otherwise."""
+    from tests.fixtures.safety_mocks import StandInCheck
+    from utils import content_safety
+
+    check = StandInCheck()
+    monkeypatch.setattr(content_safety, "_ask_model", check)
+    monkeypatch.setattr(content_safety, "_gateway", {"url": "", "token": ""})
+    return check
+
+
+# =============================================================================
 # Temporary Directory Fixtures
 # =============================================================================
 
