@@ -338,9 +338,11 @@ class TestLifecycle:
         bot._on_config_reload(JenniferConfig(name="Renamed", log_level="DEBUG"))
         assert setup.call_args.kwargs["log_level"] == "DEBUG"
 
-    async def test_reload_applies_the_safety_check_timeout(self, bot):
-        bot._on_config_reload(JenniferConfig(openclaw={"safety_check_timeout": 9}))
-        assert content_safety._check_timeout["seconds"] == 9
+    @pytest.mark.parametrize("value, seconds", [(9, 9), ("9", 9), (None, 15), ("", 15), ("soon", 15)])
+    async def test_reload_applies_the_safety_check_timeout(self, bot, value, seconds):
+        raw = {"OpenClawSafetyCheckTimeout": value}
+        bot._on_config_reload(JenniferConfig._migrate_legacy(raw))
+        assert content_safety._check_timeout["seconds"] == seconds
 
     async def test_hourly_cleanup(self, bot, app_dir):
         videos = app_dir / "data" / "videos"
