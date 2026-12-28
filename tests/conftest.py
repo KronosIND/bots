@@ -4,6 +4,7 @@ Pytest configuration and shared fixtures for Jennifer bot tests.
 
 import asyncio
 import json
+import logging
 import os
 import pytest
 import pytest_asyncio
@@ -24,6 +25,42 @@ def event_loop():
     loop = asyncio.get_event_loop_policy().new_event_loop()
     yield loop
     loop.close()
+
+
+# =============================================================================
+# Logging Isolation
+# =============================================================================
+
+@pytest.fixture(autouse=True)
+def restore_root_logging():
+    """Undo setup_logging() so its handlers don't leak into later tests."""
+    root = logging.getLogger()
+    handlers, level = root.handlers[:], root.level
+    yield
+    for handler in root.handlers[:]:
+        if handler not in handlers:
+            root.removeHandler(handler)
+            handler.close()
+    for handler in handlers:
+        if handler not in root.handlers:
+            root.addHandler(handler)
+    root.setLevel(level)
+
+
+# =============================================================================
+# Content Safety
+# =============================================================================
+
+@pytest.fixture(autouse=True)
+def meaning_check(monkeypatch):
+    """Stand in for the model behind content_safety. Allows everything until told otherwise."""
+    from tests.fixtures.safety_mocks import StandInCheck
+    from utils import content_safety
+
+    check = StandInCheck()
+    monkeypatch.setattr(content_safety, "_ask_model", check)
+    monkeypatch.setattr(content_safety, "_gateway", {"url": "", "token": ""})
+    return check
 
 
 # =============================================================================
@@ -352,5 +389,5 @@ def pytest_collection_modifyitems(config, items):
             item.add_marker(pytest.mark.config)
         elif "test_queue" in item.nodeid:
             item.add_marker(pytest.mark.queue)
-        elif "/integration/" in item.nodeid:
+        if "/integration/" in item.nodeid:
             item.add_marker(pytest.mark.integration)

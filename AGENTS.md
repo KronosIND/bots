@@ -56,6 +56,8 @@ jennifer/
 │   ├── voice_recv_class.py    # Voice recognition handler
 │   ├── music.py               # Music playback utilities
 │   ├── model_router.py        # Intelligent model selection
+│   ├── content_safety.py      # Refusal of sexual content involving minors (always on)
+│   ├── sanitization.py        # Word matching used by content_safety
 │   └── discord-ext-voice-recv/ # Custom discord.py voice extension
 │
 ├── integrations/               # External service integrations (empty)
@@ -273,6 +275,17 @@ deploy:
 1. Update Pydantic model in `core/config.py`
 2. Add migration logic in `_migrate_legacy()` if needed
 3. Update `config.json.template`
+
+### Content Safety
+Sexual content involving minors is refused on every route. This is always on: there is no
+setting for it, and no prompt, persona or model choice may loosen it.
+
+- Call `content_safety.must_refuse()` (or `ensure_allowed()`) before any new call to a chat,
+  image or video model, and on chat replies before they are shown. Pass the conversation.
+- The check needs `OpenClawGateway` and `OpenClawToken` (or `OPENCLAW_GATEWAY` and
+  `OPENCLAW_TOKEN`). Without a clear answer it refuses anything sexual and every image or video.
+- Tests use the neutral placeholders in `tests/fixtures/safety_mocks.py`. Never write sample
+  content.
 
 ### Adding a New Integration
 1. Create module in `integrations/` or `utils/`

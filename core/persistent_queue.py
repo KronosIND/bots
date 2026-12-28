@@ -150,6 +150,7 @@ class PersistentQueue:
             )
             await db.commit()
         
+        task.status = "processing"
         return task
     
     async def mark_done(self, task: Task):

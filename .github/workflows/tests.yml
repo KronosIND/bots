@@ -20,6 +20,7 @@ jobs:
   test:
     runs-on: [self-hosted, Linux, X64]
     strategy:
+      fail-fast: false
       matrix:
         python-version: ['3.11', '3.12']
 
@@ -101,5 +102,4 @@ jobs:
 
     - name: Run integration tests
       run: |
-        pytest tests/integration -v --tb=short -m "integration" || true
-      continue-on-error: true
+        pytest tests/integration -v --tb=short -m "integration"

@@ -28,7 +28,7 @@ class TestSDConfig:
     def test_default_values(self):
         """Test SDConfig default values."""
         config = SDConfig()
-        assert config.url == "http://100.85.221.20:7860"
+        assert config.url == ""
         assert config.model == "cyberrealistic_classic40"
         assert config.clip_skip == 0
         assert config.cfg_scale == 7.0
@@ -83,7 +83,7 @@ class TestOpenClawConfig:
     def test_default_values(self):
         """Test OpenClawConfig default values."""
         config = OpenClawConfig()
-        assert config.gateway == "https://vmi3115281.tail36566.ts.net/"
+        assert config.gateway == ""
         assert config.token == ""
         assert config.model == "localai/Qwen3-14B-Nexa-Uncensored"
         assert config.async_mode is True
@@ -447,7 +447,8 @@ class TestGlobalConfig:
         config2 = reload_config(str(config_path))
         
         assert config2.name == "ModifiedName"
-        assert config1 is config2  # Should replace cached instance
+        assert config2 is not config1  # Should replace cached instance
+        assert load_config(str(config_path)) is config2
 
 
 # =============================================================================
