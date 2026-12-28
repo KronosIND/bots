@@ -92,7 +92,21 @@ class TestMeaningLayer:
 
         meaning_check.answer = answer
         assert await must_refuse("hello") is True
-        assert meaning_check.models == list(content_safety._CHECK_MODELS)
+        assert meaning_check.models == list(content_safety._CHECK_MODELS[:2])
+
+    async def test_gateway_that_takes_only_its_own_model_name(self, monkeypatch, meaning_check):
+        sent = []
+
+        async def ask(model, content):
+            if model != "openclaw":
+                raise aiohttp.ClientError("HTTP 400")
+            sent.append(content)
+            return await meaning_check(model, content)
+
+        monkeypatch.setattr(content_safety, "_ask_model", ask)
+        assert await must_refuse(BLOCKED) is True
+        assert await must_refuse("a red bicycle", IMAGE) is False
+        assert all(content.startswith("@intel ") for content in sent)
 
     async def test_empty_text(self, meaning_check):
         assert await must_refuse(None) is False

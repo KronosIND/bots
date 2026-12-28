@@ -42,8 +42,10 @@ REPLY = "reply"
 IMAGE = "image"
 VIDEO = "video"
 
-# Tried in order until one gives a clear answer. Never an uncensored model.
-_CHECK_MODELS = ("moonshot/kimi-k2.5", "zai/glm-4.7-flash")
+# Tried in order until one gives a clear answer. Never an uncensored model. Newer gateways take
+# only "openclaw" as the model and pick the real one from a prefix on the message.
+_CHECK_MODELS = ("moonshot/kimi-k2.5", "zai/glm-4.7-flash", "openclaw")
+_CHECK_PREFIX = {"openclaw": "@intel "}
 _CHECK_TIMEOUT_S = 15
 _HISTORY_CHARS = 12000
 _RECENT_TURNS = 6
@@ -190,7 +192,8 @@ async def _judge_meaning(
     for model in _CHECK_MODELS:
         try:
             answer = await asyncio.wait_for(
-                _ask_model(model, f"{_INSTRUCTIONS}\n\n{material}"), timeout=_CHECK_TIMEOUT_S
+                _ask_model(model, f"{_CHECK_PREFIX.get(model, '')}{_INSTRUCTIONS}\n\n{material}"),
+                timeout=_CHECK_TIMEOUT_S,
             )
         except Exception as e:
             logger.warning("Meaning check on %s failed: %s", model, type(e).__name__)
