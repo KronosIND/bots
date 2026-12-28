@@ -23,7 +23,7 @@ from typing import Any
 import aiohttp
 
 from core.config import VideoConfig
-
+from utils import content_safety
 try:
     from utils.rate_limiter import TokenBucket
 except ImportError:
@@ -490,26 +490,34 @@ class VideoGenerator:
         output_dir: str = "outputs/videos",
         user_id: int | None = None,
         image_path: str | None = None,
+        history: list | None = None,
         **kwargs
     ) -> str:
         """Generate video with rate limiting.
+
+        Raises ContentRefused if content_safety refuses the prompt.
         
         Args:
             prompt: Text description of the video to generate
             output_dir: Directory to save the video
             user_id: Discord user ID for personalized generation
             image_path: Optional image to use as starting frame (img2vid)
+            history: Earlier conversation, so the prompt is judged in context
             **kwargs: Additional parameters for the backend
             
         Returns:
             Path to the generated video file
         """
+        await content_safety.ensure_allowed(prompt, content_safety.VIDEO, history=history)
+
         # Sanitize and validate prompt before consuming a rate-limit token
         prompt = prompt.strip()
         if not prompt:
             raise VideoGenerationError("Prompt cannot be empty")
         if len(prompt) > self.config.max_prompt_length:
             prompt = prompt[:self.config.max_prompt_length]
+            # Cutting the prompt can change its meaning, so judge what is sent.
+            await content_safety.ensure_allowed(prompt, content_safety.VIDEO, history=history)
 
         # Check rate limit
         if not self.rate_limiter.consume(1):

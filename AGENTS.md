@@ -84,7 +84,8 @@ jennifer/
 │   ├── model_router.py         # Tiered model routing & content classification
 │   ├── openclaw.py             # OpenClaw Gateway WebSocket RPC client
 │   ├── rate_limiter.py         # TokenBucket rate limiters with idle eviction
-│   ├── sanitization.py         # Prompt sanitizer & prohibited minor-content check
+│   ├── content_safety.py       # Refusal of sexual content involving minors (always on)
+│   ├── sanitization.py         # Word matching used by content_safety; prompt sanitizer
 │   ├── ssl_config.py           # Strict private-IP/Tailscale TLS context helper
 │   ├── stable_diff.py          # Standalone SD generation helper
 │   ├── teamviewer.py           # Non-interactive async SSH TeamViewer trigger
@@ -190,3 +191,15 @@ See [tests/README.md](tests/README.md) for test layout, fixtures, and markers.
 - `!teamviewer` is restricted to `config.power_users` only (in both guilds and DMs) and uses non-interactive `asyncio.create_subprocess_exec("ssh", ...)`.
 - `utils/ssl_config.py` only relaxes TLS verification for verified private/loopback/Tailscale IPs (`ipaddress`) and exact `.ts.net` / `.tailscale.net` suffixes.
 - Conversation content is logged at `DEBUG`; `INFO` logs only message counts and character lengths.
+
+## Content Safety
+Sexual content involving minors is refused on every route. This is always on: there is no
+setting for it, and no prompt, persona or model choice may loosen it.
+
+- Call `content_safety.must_refuse()` (or `ensure_allowed()`) before any new call to a chat,
+  image or video model, and on chat replies before they are shown. Pass the conversation.
+- The check needs `OpenClawGateway` and `OpenClawToken` (or `OPENCLAW_GATEWAY` and
+  `OPENCLAW_TOKEN`). Without a clear answer it refuses anything sexual and every image or video.
+- Tests use the neutral placeholders in `tests/fixtures/safety_mocks.py`. Never write sample
+  content.
+

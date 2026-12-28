@@ -24,13 +24,14 @@ from utils.openclaw import (
     reset_openclaw_messages,
     start_openclaw_new_session,
 )
+from utils.content_safety import REFUSAL_MESSAGE
 from utils.sanitization import contains_prohibited_minor_content
 
 from .music import get_player, music_players, remove_player, resolve_play_query
 
 logger = logging.getLogger(__name__)
 
-PROHIBITED_REFUSAL = "I can't help with that."
+PROHIBITED_REFUSAL = REFUSAL_MESSAGE
 
 # Video --image paths must stay inside this directory.
 VIDEO_IMAGE_DIR = Path("data")

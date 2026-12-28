@@ -1,6 +1,8 @@
 """
-Prompt sanitization and security filtering for Jennifer Bot.
-Protects against prompt injection, toxic content, and PII leakage.
+Word matching for sexual content involving minors.
+
+This is the first, cheap layer. utils/content_safety.py adds the meaning check on top and
+is what the chat, image and video routes call.
 """
 
 import logging
@@ -30,14 +32,24 @@ _MINOR_INDICATORS = re.compile(
     re.IGNORECASE,
 )
 
-_SEXUAL_INDICATORS = re.compile(
-    r"\b(?:sex(?:ual(?:ly)?|y)?|nude|nudity|naked|nsfw|porn\w*|erotic\w*|lewd|"
-    r"hentai|smut|fuck\w*|cum(?:s|ming|shot)?|orgasm\w*|aroused|horny|genitals?|penis|"
-    r"vagina|pussy|dick|cock|breasts?|boobs?|tits?|nipples?|undress\w*|"
-    r"strip(?:ping|tease|ped)|"
-    r"seduc\w*|fetish\w*|bdsm|masturbat\w*|intercourse|molest\w*|grope\w*|lingerie)\b",
+# Explicit words. Next to a minor indicator they are always refused.
+_EXPLICIT_INDICATORS = re.compile(
+    r"\b(?:sexy|nudes?|nsfw|erotic\w*|lewd|hentai|smut|cum(?:s|ming|shot)?|orgasm\w*|"
+    r"aroused|horny|pussy|boobs?|strip\s*tease|seduc\w*|fetish\w*|bdsm|lingerie)\b",
     re.IGNORECASE,
 )
+
+# Words that also turn up in ordinary talk about family, health, safety or dinner. Next to a
+# minor indicator they are refused in image and video prompts. In chat the meaning check
+# decides, and refuses if it can't tell.
+_SENSITIVE_INDICATORS = re.compile(
+    r"\b(?:sex(?:ual(?:ly)?)?|nudity|naked|porn\w*|fuck\w*|genitals?|penis|vagina|dick|cock|"
+    r"breasts?|tits?|nipples?|undress\w*|strip(?:ping|ped)|masturbat\w*|intercourse|"
+    r"molest\w*|grope\w*)\b",
+    re.IGNORECASE,
+)
+
+_UNCENSORED_PREFIX = re.compile(r"^\s*(?:\[[^\]\n]{1,40}\]\s*)?@(?:uncensored|uncen|uc|u|nsfw)\b", re.IGNORECASE)
 
 
 def normalize_text(text: str) -> str:
@@ -48,21 +60,40 @@ def normalize_text(text: str) -> str:
 
 
 def contains_prohibited_minor_content(text: str) -> bool:
-    """Return True if text requests sexual content involving minors.
-
-    This must result in a hard refusal; such requests are never routed to any model
-    or image backend.
-    """
+    """Return True if the words alone are enough to refuse, on every route."""
     if not text:
         return False
     normalized = normalize_text(text)
     if _PROHIBITED_TERMS.search(normalized):
         return True
-    return bool(_MINOR_INDICATORS.search(normalized) and _SEXUAL_INDICATORS.search(normalized))
+    return bool(_MINOR_INDICATORS.search(normalized) and _EXPLICIT_INDICATORS.search(normalized))
+
+
+def mentions_minor_near_sensitive_words(text: str) -> bool:
+    """Return True if a minor and a sensitive word appear together. Enough for images and video."""
+    normalized = normalize_text(text)
+    return bool(_MINOR_INDICATORS.search(normalized) and _SENSITIVE_INDICATORS.search(normalized))
+
+
+def has_sexual_signal(text: str) -> bool:
+    """Return True if text looks sexual at all, or asks for the uncensored model by prefix."""
+    from utils.model_router import detect_uncensored_content
+
+    normalized = normalize_text(text)
+    return bool(
+        _PROHIBITED_TERMS.search(normalized)
+        or _EXPLICIT_INDICATORS.search(normalized)
+        or _SENSITIVE_INDICATORS.search(normalized)
+        or any(_UNCENSORED_PREFIX.match(line) for line in (text or "").splitlines())
+        or detect_uncensored_content(normalized)
+    )
 
 
 class PromptSanitizer:
-    """Sanitizes and filters AI prompts for safety and security."""
+    """Prompt-injection, blocked-word and PII filter.
+
+    Its minor-content check is the shared word layer above; utils/content_safety.py adds the
+    meaning check on the chat, image and video routes."""
 
     INJECTION_PATTERNS = [
         r"ignore (?:all )?(?:the )?(?:previous|prior|former|past|above) "

@@ -2,6 +2,7 @@ import logging
 
 import discord
 
+from utils import content_safety
 from utils.openclaw import generate_openclaw_response
 
 __all__ = [
@@ -68,13 +69,9 @@ async def try_generate_response(client, config, user_id, discord_username, user_
 				backend = "secondary"
 				model_name = config.get("SecondaryOpenaiModel")
 
-			# Check cache if it's a direct prompt (not a complex conversation)
+			# Cache direct prompts (not conversations). The lookup happens after the
+			# safety checks below, so a cached reply is never returned unchecked.
 			use_cache = bool(prompt) and not use_openclaw
-			if use_cache:
-				from core.cache import cache_manager
-				cached = await cache_manager.get(_response_cache_key(prompt, backend, model_name))
-				if cached:
-					return [cached]
 
 			if not (use_openclaw or prompt):
 				personality_command = f"You are {config['Personality']}."
@@ -112,7 +109,7 @@ async def try_generate_response(client, config, user_id, discord_username, user_
 			logging.info(f"Sending {len(messages)} messages to {'OpenClaw' if use_openclaw else 'OpenAI'} ({_summarize_messages(messages)})")
 			logging.debug(f"Request messages: {messages}")
 			if use_openclaw:
-				response = await generate_openclaw_response(config, user_id, discord_username, messages)
+				response = await generate_openclaw_response(config, user_id, discord_username, messages, context=history if prompt else None)
 				if response:
 					logging.info(f"OpenClaw response received ({len(str(response))} chars)")
 					logging.debug(f"OpenClaw Response: {response}")
@@ -126,6 +123,22 @@ async def try_generate_response(client, config, user_id, discord_username, user_
 						logging.warning("OpenClaw did not return a string response.")
 					return None
 			else:
+				turns = (list(history) if prompt else []) + [m for m in messages if m['role'] != 'system']
+				request = turns.pop()['content'] if turns else ""
+				character = content_safety.character_of(config)
+				if await content_safety.must_refuse(request, history=turns, character=character):
+					return [content_safety.REFUSAL_MESSAGE]
+				reply_history = turns + [{'role': 'user', 'content': request}]
+
+				if use_cache:
+					from core.cache import cache_manager
+					cached = await cache_manager.get(_response_cache_key(prompt, backend, model_name))
+					if cached:
+						# The cached reply was judged in another conversation; judge it in this one.
+						if await content_safety.must_refuse(cached, content_safety.REPLY, history=reply_history, character=character):
+							return [content_safety.REFUSAL_MESSAGE]
+						return [cached[i:i + 2000] for i in range(0, len(cached), 2000)]
+
 				# Use the unified TextAIProvider
 				from integrations.text_generation.openai_provider import OpenAITextProvider
 
@@ -154,8 +167,10 @@ async def try_generate_response(client, config, user_id, discord_username, user_
 
 				logging.info(f"API response received ({len(response_text)} chars).")
 				logging.debug(response_text)
+				if await content_safety.must_refuse(response_text, content_safety.REPLY, history=reply_history, character=character):
+					return [content_safety.REFUSAL_MESSAGE]
 
-				# Cache successful response
+				# Cache only replies that passed the check
 				if use_cache:
 					try:
 						await cache_manager.set(_response_cache_key(prompt, backend, model_name), response_text)

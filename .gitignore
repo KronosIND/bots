@@ -7,6 +7,7 @@ logs/
 vision*
 jennifer_localai/
 comfy*
+!integrations/image_generation/comfyui_adapter.py
 workflow_*
 !config.json.template
 .env

@@ -15,6 +15,7 @@ from nacl.signing import SigningKey
 from core.service_health import ServiceRegistry
 from core.tracing import SpanStatus, get_tracer
 from utils.sanitization import contains_prohibited_minor_content
+from utils import content_safety
 from utils.ssl_config import SSLConfigManager
 
 tracer = get_tracer()
@@ -781,12 +782,21 @@ class OpenClawClient:
             logging.error(f"Failed to communicate with OpenClaw Gateway: {e}")
             return f"❌ Connection to OpenClaw failed: {str(e)}"
 
-    async def send_message(self, user_id, user_name, messages, config):
+    async def send_message(self, user_id, user_name, messages, config, context=None):
         """
         Sends a conversation history to a user-specific OpenClaw agent.
         Integrates with model_router for intelligent model selection.
         Requests for sexual content involving minors are refused without calling any model.
+
+        Both the request and the reply go through content_safety first. ``context`` is earlier
+        conversation that isn't in ``messages`` but matters for judging the request.
         """
+        turns = list(context or []) + [m for m in messages if m.get("role") != "system"]
+        request = turns.pop().get("content") if turns else ""
+        character = content_safety.character_of(config)
+        if await content_safety.must_refuse(request, history=turns, character=character):
+            return content_safety.REFUSAL_MESSAGE
+
         user_texts = self._user_texts(messages)
         last_message = user_texts[-1] if user_texts else ""
 
@@ -836,7 +846,7 @@ class OpenClawClient:
 
         try:
             async with aiohttp.ClientSession() as session:
-                return await self.send_message_with_fallback(
+                reply = await self.send_message_with_fallback(
                     session, payload, self.headers,
                     requested_model, []
                 )
@@ -844,6 +854,13 @@ class OpenClawClient:
         except Exception as e:
             logging.error(f"Failed to communicate with OpenClaw Gateway: {e}")
             return f"❌ Connection to OpenClaw failed: {str(e)}"
+
+        turns.append({"role": "user", "content": request})
+        if await content_safety.must_refuse(
+            reply, content_safety.REPLY, history=turns, character=character
+        ):
+            return content_safety.REFUSAL_MESSAGE
+        return reply
 
 _GLOBAL_OPENCLAW_CLIENT = None
 
@@ -878,7 +895,7 @@ def get_client(config):
         )
     return _GLOBAL_OPENCLAW_CLIENT
 
-async def generate_openclaw_response(config, user_id, discord_username, messages):
+async def generate_openclaw_response(config, user_id, discord_username, messages, context=None):
     """High-level entry point for Jennifer's interaction loop with tracing."""
     span_id = tracer.start_span("openclaw_generate_response", "openclaw",
                                  attributes={"user_id": user_id, "message_count": len(messages)})
@@ -902,7 +919,7 @@ async def generate_openclaw_response(config, user_id, discord_username, messages
             return "System configuration error: OpenClaw credentials missing."
 
         tracer.add_event("sending_message")
-        result = await client.send_message(user_id, discord_username, messages, config)
+        result = await client.send_message(user_id, discord_username, messages, config, context=context)
         tracer.add_event("response_received", {"response_length": len(result) if result else 0})
         tracer.end_span(span_id, SpanStatus.SUCCESS)
         ServiceRegistry.get("openclaw").mark_success()

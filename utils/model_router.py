@@ -203,8 +203,8 @@ TASK_TYPE_KEYWORDS = {
     ],
 }
 
-# Unambiguous explicit-content indicators only. Terms involving minors must never appear here:
-# such content is refused outright (see utils.sanitization.contains_prohibited_minor_content).
+# Unambiguous adult-content indicators only. Terms involving minors must never appear here:
+# such requests are refused outright (see utils/content_safety.py).
 UNCENSORED_KEYWORD_PATTERNS = [
     r'\bnsfw\b',
     r'\bxxx\b',
@@ -300,10 +300,19 @@ REFUSAL_MESSAGE = "I can't help with that."
 
 
 def is_prohibited_content(text: str) -> bool:
-    """Return True if text requests sexual content involving minors (hard refusal)."""
-    from utils.sanitization import contains_prohibited_minor_content
+    """Return True if text must be refused instead of routed.
 
-    return contains_prohibited_minor_content(text or "")
+    Besides the explicit word layer, a minor next to any sensitive word is enough here, so
+    such a request is never routed (least of all to the uncensored tier). The chat route has
+    already run content_safety's meaning check before routing.
+    """
+    from utils.sanitization import (
+        contains_prohibited_minor_content,
+        mentions_minor_near_sensitive_words,
+    )
+
+    text = text or ""
+    return contains_prohibited_minor_content(text) or mentions_minor_near_sensitive_words(text)
 
 
 def split_leading_timestamp(text: str) -> tuple[str, str]:
@@ -451,17 +460,20 @@ def detect_task_type(message: str) -> str:
 def detect_uncensored_content(message: str) -> bool:
     """Detect explicit adult content keywords for uncensored routing.
 
-    Returns True if message contains explicit content indicators. Always returns False for
-    content involving minors, which must be refused rather than routed.
+    Returns True if message contains explicit content indicators, except where the request
+    must be refused, which is never routed to the uncensored tier.
     The matched pattern and original text are intentionally NOT logged
     to avoid sensitive content appearing in log files.
     """
-    if not message or not _UNCENSORED_RE.search(message):
+    if not message or is_prohibited_content(message):
         return False
-    if is_prohibited_content(message):
-        return False
-    logger.debug("Uncensored content detected (pattern withheld from log)")
-    return True
+
+    msg_lower = message.lower()
+    for pattern in UNCENSORED_KEYWORD_PATTERNS:
+        if re.search(pattern, msg_lower):
+            logger.debug("Uncensored content detected (pattern withheld from log)")
+            return True
+    return False
 
 
 def _match_route_prefix(message: str) -> tuple[ModelTier, str | None] | None:

@@ -446,7 +446,8 @@ class TestGlobalConfig:
         config2 = reload_config(str(config_path))
 
         assert config2.name == "ModifiedName"
-        assert config1 is config2  # Should replace cached instance
+        assert config2 is not config1  # Should replace cached instance
+        assert load_config(str(config_path)) is config2
 
 
 # =============================================================================

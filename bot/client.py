@@ -27,7 +27,8 @@ from core.metrics import (
 )
 from core.health import monitor as health_monitor
 from core.redis_client import redis_manager
-from utils.sanitization import get_sanitizer
+from utils import content_safety
+from utils.sanitization import contains_prohibited_minor_content, get_sanitizer
 
 import bot.commands.handlers as handlers
 from bot.commands.handlers import (
@@ -81,6 +82,7 @@ class JenniferBot(discord.AutoShardedClient):
         self._config_path = config_path
         self.worker_mode = worker_mode
         self.sanitizer = get_sanitizer(config)
+        content_safety.set_gateway(config.openclaw.gateway, config.openclaw.token)
         self.tree = app_commands.CommandTree(self)
 
         # Task queues
@@ -201,6 +203,7 @@ class JenniferBot(discord.AutoShardedClient):
         old_log_level = self.config.log_level
         self.config = new_config
         self.sanitizer = get_sanitizer(new_config)
+        content_safety.set_gateway(new_config.openclaw.gateway, new_config.openclaw.token)
 
         # Re-apply log level if it changed
         if new_config.log_level != old_log_level:
@@ -331,11 +334,13 @@ class JenniferBot(discord.AutoShardedClient):
             from utils.video_gen import VideoGenerator
             generator = VideoGenerator(self.config.video)
 
+            history = await history_manager.get_history(str(task.user_id))
             video_path = await generator.generate(
                 prompt=payload["prompt"],
                 output_dir="data/videos",
                 user_id=task.user_id,
                 image_path=payload.get("image_path"),
+                history=history,
             )
 
             guild = getattr(channel, "guild", None)
@@ -350,6 +355,9 @@ class JenniferBot(discord.AutoShardedClient):
 
             await channel.send("🎬 Done!", file=discord.File(video_path))
             await vid_msg.delete()
+        except content_safety.ContentRefused as refusal:
+            with contextlib.suppress(discord.HTTPException):
+                await vid_msg.edit(content=str(refusal))
         except Exception as e:
             logger.exception(f"Video generation failed for task {task.id}: {e}")
             with contextlib.suppress(discord.HTTPException):
@@ -474,6 +482,10 @@ class JenniferBot(discord.AutoShardedClient):
 
     async def _process_incoming_message(self, message: discord.Message):
         if not self.can_respond_in(message.channel, message.author.id):
+            return
+
+        if contains_prohibited_minor_content(message.content):
+            await message.channel.send(content_safety.REFUSAL_MESSAGE)
             return
 
         parsed_command = extract_prefixed_command(
