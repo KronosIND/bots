@@ -13,6 +13,7 @@ from integrations.image_generation import (
     PromptFormatter,
     create_adapter,
 )
+from utils import content_safety
 
 
 async def generate_image_with_sd(prompt: str) -> str:
@@ -66,6 +67,10 @@ async def generate_image_with_sd(prompt: str) -> str:
     sd_api_url = config["SDURL"]
     if not sd_api_url:
         return "Error: SD_API_URL environment variable not set"
+
+    full_prompt = f"{config['SDPositivePrompt']} {prompt}"
+    if await content_safety.must_refuse(full_prompt, content_safety.IMAGE):
+        return f"Error: {content_safety.REFUSAL_MESSAGE}"
 
     try:
         # Create adapter and formatter

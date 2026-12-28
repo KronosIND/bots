@@ -14,6 +14,9 @@ from core.config import JenniferConfig
 from core.persistent_queue import PersistentQueue, Task
 from core.redis_client import redis_manager
 
+from utils.content_safety import REFUSAL_MESSAGE
+from utils.sanitization import contains_prohibited_minor_content
+
 from .music import get_player, music_players
 
 logger = logging.getLogger(__name__)
@@ -156,6 +159,11 @@ async def handle_command(
         command = extract_prefixed_command(full_message, bot_name, bot.user.id)
         if not command:
             return False
+
+    if contains_prohibited_minor_content(command):
+        logger.warning(f"Refused a command from user {user_id}")
+        await message.channel.send(REFUSAL_MESSAGE)
+        return True
 
     logger.info(f"Processing command: '{command}' from user {user_id}")
     command_lower = command.lower()

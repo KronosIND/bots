@@ -8,6 +8,7 @@ import logging
 from openai import AsyncOpenAI
 from circuitbreaker import circuit
 
+from utils import content_safety
 from integrations.ai_interface import TextAIProvider, AIRequest, AIResponse
 
 logger = logging.getLogger(__name__)
@@ -22,7 +23,10 @@ class OpenAITextProvider(TextAIProvider):
     async def generate(self, request: AIRequest) -> AIResponse:
         """Fallback for simple prompt generation."""
         messages = [{"role": "user", "content": request.prompt}]
-        return await self.chat(messages, **(request.options or {}))
+        await content_safety.ensure_allowed(request.prompt, content_safety.CHAT)
+        response = await self.chat(messages, **(request.options or {}))
+        await content_safety.ensure_allowed(response.content, content_safety.REPLY, history=messages)
+        return response
 
     @circuit(failure_threshold=5, recovery_timeout=60)
     async def chat(self, messages: List[Dict[str, str]], **kwargs) -> AIResponse:

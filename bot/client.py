@@ -26,7 +26,7 @@ from core.metrics import (
 )
 from core.health import monitor as health_monitor
 from core.redis_client import redis_manager
-from utils.sanitization import get_sanitizer
+from utils.sanitization import PROHIBITED_CONTENT, get_sanitizer
 
 from bot.commands.handlers import (
     handle_command,
@@ -37,6 +37,7 @@ from bot.commands.handlers import (
 )
 from bot.commands.music import cleanup_empty_voice_channels
 from bot.commands.slash_commands import register_slash_commands
+from utils import content_safety
 
 logger = logging.getLogger(__name__)
 tracer = get_tracer()
@@ -57,6 +58,7 @@ class JenniferBot(discord.AutoShardedClient):
         self.config = config
         self._config_path = config_path
         self.sanitizer = get_sanitizer(config)
+        content_safety.set_gateway(config.openclaw.gateway, config.openclaw.token)
         self.tree = app_commands.CommandTree(self)
 
         # Task queues
@@ -119,6 +121,7 @@ class JenniferBot(discord.AutoShardedClient):
         old_log_level = self.config.log_level
         self.config = new_config
         self.sanitizer = get_sanitizer(new_config)
+        content_safety.set_gateway(new_config.openclaw.gateway, new_config.openclaw.token)
 
         # Re-apply log level if it changed
         if new_config.log_level != old_log_level:
@@ -214,12 +217,18 @@ class JenniferBot(discord.AutoShardedClient):
         from utils.video_gen import VideoGenerator
         generator = VideoGenerator(self.config.video)
         
-        video_path = await generator.generate(
-            prompt=payload["prompt"],
-            output_dir="data/videos",
-            user_id=task.user_id,
-            image_path=payload.get("image_path"),
-        )
+        from core.history import history_manager
+        try:
+            video_path = await generator.generate(
+                prompt=payload["prompt"],
+                output_dir="data/videos",
+                user_id=task.user_id,
+                image_path=payload.get("image_path"),
+                history=await history_manager.get_history(str(task.user_id)),
+            )
+        except content_safety.ContentRefused as refusal:
+            await vid_msg.edit(content=str(refusal))
+            return
         
         await channel.send(f"🎬 Done!", file=discord.File(video_path))
         await vid_msg.delete()
@@ -300,6 +309,9 @@ class JenniferBot(discord.AutoShardedClient):
             is_safe, reason = self.sanitizer.check_safety(message.content)
             if not is_safe:
                 logger.warning(f"Unsafe message from {message.author.id}: {reason}")
+                if reason == PROHIBITED_CONTENT:
+                    await message.channel.send(content_safety.REFUSAL_MESSAGE)
+                    return
                 await message.channel.send(f"⚠️ Sorry, I can't process that message: {reason}")
                 return
 

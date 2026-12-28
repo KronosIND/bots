@@ -3,6 +3,7 @@ import logging
 import discord
 from openai import AsyncOpenAI
 
+from utils import content_safety
 from utils.openclaw import generate_openclaw_response
 
 __all__ = [
@@ -57,6 +58,10 @@ async def try_generate_response(client, config, user_id, discord_username, user_
 				from core.history import history_manager
 				history = await history_manager.get_history(user_id_str)
 
+			character = content_safety.character_of(config)
+			if prompt and await content_safety.must_refuse(prompt, history=history, character=character):
+				return [content_safety.REFUSAL_MESSAGE]
+
 			# Check cache if it's a direct prompt (not a complex conversation)
 			if prompt:
 				from core.cache import cache_manager
@@ -99,7 +104,7 @@ async def try_generate_response(client, config, user_id, discord_username, user_
 
 			logging.info(f"Sending data to {'OpenClaw' if use_openclaw else 'OpenAI'}: {messages}")
 			if use_openclaw:
-				response = await generate_openclaw_response(config, user_id, discord_username, messages)
+				response = await generate_openclaw_response(config, user_id, discord_username, messages, context=history if prompt else None)
 				if response:
 					logging.info(f"OpenClaw Response: {response}")
 					if isinstance(response, str):
@@ -114,6 +119,11 @@ async def try_generate_response(client, config, user_id, discord_username, user_
 						logging.warning("OpenClaw did not return a string response.")
 					return None
 			else:
+				turns = (list(history) if prompt else []) + [m for m in messages if m['role'] != 'system']
+				request = turns.pop()['content'] if turns else ""
+				if not prompt and await content_safety.must_refuse(request, history=turns, character=character):
+					return [content_safety.REFUSAL_MESSAGE]
+
 				# Use the unified TextAIProvider
 				from integrations.text_generation.openai_provider import OpenAITextProvider
 				
@@ -139,6 +149,9 @@ async def try_generate_response(client, config, user_id, discord_username, user_
 
 				logging.info("API response received.")
 				logging.debug(response_text)
+				turns.append({'role': 'user', 'content': request})
+				if await content_safety.must_refuse(response_text, content_safety.REPLY, history=turns, character=character):
+					return [content_safety.REFUSAL_MESSAGE]
 
 				# Cache successful response
 				if prompt:
