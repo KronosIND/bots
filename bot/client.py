@@ -23,11 +23,10 @@ from bot.commands.handlers import (
     handle_command,
     handle_messages as process_message,
     active_users,
-    image_queue as global_image_queue,
-    video_queue as global_video_queue,
-    message_queue as global_message_queue,
 )
 from bot.commands.music import cleanup_empty_voice_channels
+from utils import content_safety
+from utils.sanitization import contains_prohibited_minor_content
 
 logger = logging.getLogger(__name__)
 tracer = get_tracer()
@@ -47,6 +46,7 @@ class JenniferBot(discord.AutoShardedClient):
 
         self.config = config
         self._config_path = config_path
+        content_safety.set_gateway(config.openclaw.gateway, config.openclaw.token)
         self.user_message_histories: Dict[str, Any] = {}
         self.history_file_name = config.get_history_file_name()
 
@@ -57,7 +57,6 @@ class JenniferBot(discord.AutoShardedClient):
         self.message_queue: PersistentQueue = self.task_manager.get_queue("message")
 
         # Set global references for command handlers
-        global global_image_queue, global_video_queue, global_message_queue
         import bot.commands.handlers as handlers
         handlers.image_queue = self.image_queue
         handlers.video_queue = self.video_queue
@@ -107,6 +106,7 @@ class JenniferBot(discord.AutoShardedClient):
         """
         old_log_level = self.config.log_level
         self.config = new_config
+        content_safety.set_gateway(new_config.openclaw.gateway, new_config.openclaw.token)
 
         # Re-apply log level if it changed
         if new_config.log_level != old_log_level:
@@ -298,6 +298,7 @@ class JenniferBot(discord.AutoShardedClient):
                 output_dir="/app/data/videos",
                 user_id=task.user_id,
                 image_path=payload.get("image_path"),
+                history=self.user_message_histories.get(str(task.user_id), []),
             )
             
             # Send the video
@@ -309,6 +310,8 @@ class JenniferBot(discord.AutoShardedClient):
             # Delete the status message
             await vid_msg.delete()
             
+        except content_safety.ContentRefused as refusal:
+            await vid_msg.edit(content=str(refusal))
         except Exception as e:
             logger.exception(f"Video generation failed: {e}")
             await vid_msg.edit(content=f"{vid_msg.content}\n\n❌ Video generation failed: {str(e)[:200]}")
@@ -467,6 +470,12 @@ class JenniferBot(discord.AutoShardedClient):
             ):
                 tracer.add_event("non_allowed_channel", {"channel_id": message.channel.id})
                 logger.debug(f"Message in non-allowed channel {message.channel.id}")
+                tracer.end_span(span_id)
+                return
+            
+            if contains_prohibited_minor_content(message.content):
+                tracer.add_event("refused")
+                await message.channel.send(content_safety.REFUSAL_MESSAGE)
                 tracer.end_span(span_id)
                 return
             
