@@ -471,9 +471,12 @@ class TestHandlerFunctions:
         }
         fake_client.normalize_id = lambda uid: f"jennifer-user-{uid}"
 
-        with patch("bot.commands.handlers.get_client", return_value=fake_client), \
-             patch("bot.commands.handlers.delete_openclaw_agent", new=AsyncMock()), \
-             patch("bot.commands.handlers.save_message_histories", new=AsyncMock()):
+        mock_discord_message.channel.send.return_value = MagicMock(edit=AsyncMock())
+
+        # The handler imports these inside the function, so patch them at their source
+        with patch("utils.openclaw.get_client", return_value=fake_client), \
+             patch("utils.openclaw.delete_openclaw_agent", new=AsyncMock()), \
+             patch("utils.interactions.save_message_histories", new=AsyncMock()):
 
             await handle_recreate_agent_command(
                 message=mock_discord_message,

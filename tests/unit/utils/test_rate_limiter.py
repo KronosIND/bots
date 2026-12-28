@@ -30,7 +30,7 @@ class TestTokenBucket:
         bucket = TokenBucket(capacity=5, refill_rate=1.0)
         assert bucket.consume(1) is True
         assert bucket.consume(2) is True
-        assert bucket.tokens == 2  # 5 - 1 - 2
+        assert bucket.tokens == pytest.approx(2, abs=0.1)  # 5 - 1 - 2, plus a little refill
 
     def test_consume_exceeds_capacity(self):
         """Test consuming more tokens than available."""

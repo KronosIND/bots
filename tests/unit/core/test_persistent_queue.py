@@ -247,7 +247,7 @@ class TestPersistentQueue:
     async def test_get_stats(self, temp_data_dir: Path):
         """Test getting queue statistics."""
         db_path = temp_data_dir / "test_stats.db"
-        queue = PersistentQueue(str(db_path))
+        queue = PersistentQueue(str(db_path), max_retries=1)
         await queue.initialize()
 
         # Add and complete some tasks
