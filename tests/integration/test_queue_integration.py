@@ -99,12 +99,12 @@ class TestQueueIntegration:
         
         async def consumer():
             while True:
-                try:
-                    task = await asyncio.wait_for(queue.get(), timeout=2.0)
-                    await consumed.put(task.payload)
-                    await queue.mark_done(task)
-                except asyncio.TimeoutError:
-                    break
+                task = await queue.get()
+                await queue.mark_done(task)
+                await consumed.put((task.payload["producer"], task.payload["task"]))
+        
+        async def collect():
+            return [await consumed.get() for _ in range(num_producers * tasks_per_producer)]
         
         # Start producers and consumers
         producers = [asyncio.create_task(producer(i)) for i in range(num_producers)]
@@ -113,16 +113,23 @@ class TestQueueIntegration:
         # Wait for producers to finish
         await asyncio.gather(*producers)
         
-        # Wait a bit for consumers to process
-        await asyncio.sleep(0.5)
-        
-        # Cancel consumers
+        # Wait until every task has come through, however slow the disk is. A consumer only ends
+        # by failing, and then result() raises its error here.
+        collector = asyncio.create_task(collect())
+        finished, _ = await asyncio.wait(
+            [collector, *consumers], timeout=60, return_when=asyncio.FIRST_COMPLETED
+        )
         for c in consumers:
             c.cancel()
+        await asyncio.gather(*consumers, return_exceptions=True)
+        assert finished, "the consumers stopped making progress"
+        for t in finished:
+            t.result()
         
-        # Verify all tasks were consumed
-        assert produced.qsize() == num_producers * tasks_per_producer
-        assert consumed.qsize() == num_producers * tasks_per_producer
+        # Verify each task was consumed exactly once
+        expected = [produced.get_nowait() for _ in range(produced.qsize())]
+        assert len(expected) == num_producers * tasks_per_producer
+        assert sorted(collector.result()) == sorted(expected)
 
     async def test_queue_recovery_with_mixed_status(self, temp_data_dir: Path):
         """Test recovery when some tasks are done, some pending."""
