@@ -100,8 +100,8 @@ class TestQueueIntegration:
         async def consumer():
             while True:
                 task = await queue.get()
-                await consumed.put((task.payload["producer"], task.payload["task"]))
                 await queue.mark_done(task)
+                await consumed.put((task.payload["producer"], task.payload["task"]))
         
         async def collect():
             return [await consumed.get() for _ in range(num_producers * tasks_per_producer)]
@@ -121,6 +121,7 @@ class TestQueueIntegration:
         )
         for c in consumers:
             c.cancel()
+        await asyncio.gather(*consumers, return_exceptions=True)
         assert finished, "the consumers stopped making progress"
         for t in finished:
             t.result()
