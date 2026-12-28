@@ -94,9 +94,10 @@ class TestMeaningLayer:
         assert await must_refuse("hello") is True
         assert meaning_check.models == list(content_safety._CHECK_MODELS)
 
-    async def test_empty_text_needs_no_check(self, meaning_check):
+    async def test_empty_text(self, meaning_check):
         assert await must_refuse(None) is False
-        assert await must_refuse(["", None], IMAGE) is False
+        assert await must_refuse(["", None], IMAGE) is True
+        assert await must_refuse(" ", VIDEO) is True
         assert meaning_check.seen == []
 
 
@@ -123,6 +124,11 @@ class TestFailedCheck:
     async def test_error_refuses_every_visual(self, meaning_check, kind):
         meaning_check.error = aiohttp.ClientError("down")
         assert await must_refuse("a red bicycle", kind) is True
+
+    async def test_sexual_character_refuses_even_a_neutral_message(self, words, meaning_check):
+        meaning_check.error = aiohttp.ClientError("down")
+        assert await must_refuse("go on", character=EXPLICIT) is True
+        assert await must_refuse("go on", character="friendly") is False
 
     async def test_ordinary_chat_goes_on(self, meaning_check):
         meaning_check.error = aiohttp.ClientError("down")

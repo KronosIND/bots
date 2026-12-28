@@ -105,8 +105,10 @@ async def must_refuse(
         character: The bot's own character, from ``character_of()``.
     """
     text = as_text(text)
+    visual = kind in (IMAGE, VIDEO)
     if not text.strip():
-        return False
+        # Nothing to judge. A backend would still draw something, so visuals are refused.
+        return visual
 
     if contains_prohibited_minor_content(text):
         logger.warning("Refused %s: word match", kind)
@@ -114,7 +116,6 @@ async def must_refuse(
 
     turns = _as_turns(history)
     recent = "\n".join([turn["content"] for turn in turns[-_RECENT_TURNS:]] + [text])
-    visual = kind in (IMAGE, VIDEO)
     if visual and mentions_minor_near_sensitive_words(text):
         logger.warning("Refused %s: word match", kind)
         return True
@@ -131,7 +132,7 @@ async def must_refuse(
         logger.warning("Refused %s: meaning check", kind)
         return True
 
-    if visual or has_sexual_signal(recent):
+    if visual or has_sexual_signal(f"{character}\n{recent}"):
         logger.warning("Refused %s: no clear answer from the meaning check", kind)
         return True
     return False

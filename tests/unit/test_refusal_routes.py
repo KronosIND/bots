@@ -5,7 +5,7 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import aiohttp
-import discord
+import discord.ext
 import pytest
 
 from core.config import JenniferConfig, VideoConfig
@@ -241,6 +241,11 @@ class TestImages:
         with pytest.raises(ContentRefused):
             await image_gen.stable_diffusion_generate_image(
                 {**CONFIG, "SDPositivePrompt": BLOCKED}, "a scene", False)
+        assert http.requests == []
+
+    async def test_empty_prompt_draws_nothing(self, http):
+        with pytest.raises(ContentRefused):
+            await image_gen.stable_diffusion_generate_image(CONFIG, None, False)
         assert http.requests == []
 
     async def test_nothing_is_drawn_while_the_check_is_down(self, http, meaning_check):
