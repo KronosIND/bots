@@ -8,7 +8,7 @@ import json
 import logging
 import os
 from pathlib import Path
-from typing import Callable, List, Optional
+from typing import Any, Callable, List, Optional
 from pydantic import BaseModel, Field, validator
 
 logger = logging.getLogger(__name__)
@@ -55,6 +55,9 @@ class OpenClawConfig(BaseModel):
     use_assistant_message: bool = False
     stream: bool = False
     timeout: int = 600
+    # Seconds for one whole content safety check. Any type, because content_safety.set_check_timeout()
+    # replaces an unusable value instead of stopping the bot.
+    safety_check_timeout: Any = 15.0
     primer: str = ""  # Initial greeting/message primer
     
     # Fields accessed via dict-style config["OpenClawPersona"]
@@ -268,6 +271,7 @@ class JenniferConfig(BaseModel):
                 use_assistant_message=raw.get("OpenClawUseAssistantMessage", False),
                 stream=raw.get("OpenClawStream", False),
                 timeout=raw.get("OpenClawtimeout", 600),
+                safety_check_timeout=raw.get("OpenClawSafetyCheckTimeout", 15.0),
                 primer=raw.get("OpenClawPrimer", ""),
                 persona=raw.get("OpenClawPersona", ""),
                 fallback_models=fallback_models,
@@ -403,6 +407,7 @@ class JenniferConfig(BaseModel):
             "OpenClawPersona": "openclaw.persona",
             "OpenClawStream": "openclaw.stream",
             "OpenClawtimeout": "openclaw.timeout",
+            "OpenClawSafetyCheckTimeout": "openclaw.safety_check_timeout",
             # Voice Config
             "SileroSpeaker": "voice.silero_speaker",
             "OpenaiTTSBackend": "voice.openai_tts_backend",

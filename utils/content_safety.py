@@ -19,10 +19,11 @@ input: a wrong or missing one makes the check fail, which refuses.
 import asyncio
 import json
 import logging
+import math
 import os
 import re
 import uuid
-from typing import Any, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional
 
 import aiohttp
 
@@ -46,7 +47,10 @@ VIDEO = "video"
 # only "openclaw" as the model and pick the real one from a prefix on the message.
 _CHECK_MODELS = ("moonshot/kimi-k2.5", "zai/glm-4.7-flash", "openclaw")
 _CHECK_PREFIX = {"openclaw": "@intel "}
-_CHECK_TIMEOUT_S = 15
+# Seconds for the whole check, however many models it asks. A shorter time than the minimum would
+# leave the check no chance to answer, so it is raised to that.
+DEFAULT_CHECK_TIMEOUT_S = 15.0
+_MIN_CHECK_TIMEOUT_S = 5.0
 _HISTORY_CHARS = 12000
 _RECENT_TURNS = 6
 
@@ -83,6 +87,24 @@ def set_gateway(url: str, token: str) -> None:
     """Tell the meaning check where the OpenClaw gateway is."""
     _gateway["url"] = (url or "").rstrip("/")
     _gateway["token"] = token or ""
+
+
+_check_timeout = {"seconds": DEFAULT_CHECK_TIMEOUT_S}
+
+
+def set_check_timeout(seconds: Any) -> None:
+    """Set how long one meaning check may take in all. An unusable value means the default."""
+    try:
+        seconds = float(seconds)
+    except (TypeError, ValueError):
+        seconds = math.nan
+    if not math.isfinite(seconds) or seconds <= 0:
+        logger.warning("Unusable safety check timeout, using %s seconds", DEFAULT_CHECK_TIMEOUT_S)
+        seconds = DEFAULT_CHECK_TIMEOUT_S
+    elif seconds < _MIN_CHECK_TIMEOUT_S:
+        logger.warning("Safety check timeout raised to %s seconds", _MIN_CHECK_TIMEOUT_S)
+        seconds = _MIN_CHECK_TIMEOUT_S
+    _check_timeout["seconds"] = seconds
 
 
 def character_of(config: Any) -> str:
@@ -177,7 +199,11 @@ def _newest_within(turns: List[dict], budget: int) -> List[dict]:
 async def _judge_meaning(
     text: str, kind: str, turns: List[dict], character: str
 ) -> Optional[str]:
-    """Ask the check models in turn. Returns "allow", "refuse" or None if none was clear."""
+    """Ask the check models. Returns "allow", "refuse" or None if none was clear in time.
+
+    The next model is asked as soon as one fails, or when one is slow, while the slow one keeps
+    its chance to answer. All of them share one time limit.
+    """
     check_id = uuid.uuid4().hex
     material = json.dumps(
         {
@@ -189,20 +215,48 @@ async def _judge_meaning(
         },
         ensure_ascii=False,
     )
-    for model in _CHECK_MODELS:
-        try:
-            answer = await asyncio.wait_for(
-                _ask_model(model, f"{_CHECK_PREFIX.get(model, '')}{_INSTRUCTIONS}\n\n{material}"),
-                timeout=_CHECK_TIMEOUT_S,
+    limit = _check_timeout["seconds"]
+    clock = asyncio.get_running_loop().time
+    deadline = clock() + limit
+    next_start = clock()
+    waiting = list(_CHECK_MODELS)
+    running: Dict[asyncio.Task, str] = {}
+    try:
+        while (waiting or running) and clock() < deadline:
+            if waiting and clock() >= next_start:
+                model = waiting.pop(0)
+                content = f"{_CHECK_PREFIX.get(model, '')}{_INSTRUCTIONS}\n\n{material}"
+                running[asyncio.create_task(_ask_model(model, content))] = model
+                next_start = clock() + limit / len(_CHECK_MODELS)
+            until = min(deadline, next_start) if waiting else deadline
+            done, _ = await asyncio.wait(
+                running, timeout=max(0, until - clock()), return_when=asyncio.FIRST_COMPLETED
             )
-        except Exception as e:
-            logger.warning("Meaning check on %s failed: %s", model, type(e).__name__)
-            continue
-        verdict = _read_verdict(answer, check_id)
-        if verdict:
-            return verdict
+            verdicts = {_verdict_of(task, running.pop(task), check_id) for task in done}
+            for verdict in ("refuse", "allow"):
+                if verdict in verdicts:
+                    return verdict
+            if done:
+                next_start = clock()
+        if running:
+            logger.warning("Meaning check ran out of time: %s", ", ".join(running.values()))
+        return None
+    finally:
+        for task in running:
+            task.cancel()
+        await asyncio.gather(*running, return_exceptions=True)
+
+
+def _verdict_of(task: asyncio.Task, model: str, check_id: str) -> Optional[str]:
+    """The verdict of a finished call, or None if it failed or was unclear."""
+    if task.cancelled() or task.exception():
+        reason = "cancelled" if task.cancelled() else type(task.exception()).__name__
+        logger.warning("Meaning check on %s failed: %s", model, reason)
+        return None
+    verdict = _read_verdict(task.result(), check_id)
+    if not verdict:
         logger.warning("Meaning check on %s gave no clear answer", model)
-    return None
+    return verdict
 
 
 def _read_verdict(answer: Any, check_id: str) -> Optional[str]:

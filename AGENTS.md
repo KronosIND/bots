@@ -277,13 +277,15 @@ deploy:
 3. Update `config.json.template`
 
 ### Content Safety
-Sexual content involving minors is refused on every route. This is always on: there is no
-setting for it, and no prompt, persona or model choice may loosen it.
+Sexual content involving minors is refused on every route. This is always on: no
+setting turns it off, and no prompt, persona or model choice may loosen it.
 
 - Call `content_safety.must_refuse()` (or `ensure_allowed()`) before any new call to a chat,
   image or video model, and on chat replies before they are shown. Pass the conversation.
 - The check needs `OpenClawGateway` and `OpenClawToken` (or `OPENCLAW_GATEWAY` and
   `OPENCLAW_TOKEN`). Without a clear answer it refuses anything sexual and every image or video.
+- `OpenClawSafetyCheckTimeout` is the time in seconds for one whole check, 15 by default. Anything
+  under 5 counts as 5, so a short time can't switch the check off.
 - Tests use the neutral placeholders in `tests/fixtures/safety_mocks.py`. Never write sample
   content.
 
