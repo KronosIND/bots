@@ -47,6 +47,7 @@ class JenniferBot(discord.AutoShardedClient):
         self.config = config
         self._config_path = config_path
         content_safety.set_gateway(config.openclaw.gateway, config.openclaw.token)
+        content_safety.set_check_timeout(config.openclaw.safety_check_timeout)
         self.user_message_histories: Dict[str, Any] = {}
         self.history_file_name = config.get_history_file_name()
 
@@ -107,6 +108,7 @@ class JenniferBot(discord.AutoShardedClient):
         old_log_level = self.config.log_level
         self.config = new_config
         content_safety.set_gateway(new_config.openclaw.gateway, new_config.openclaw.token)
+        content_safety.set_check_timeout(new_config.openclaw.safety_check_timeout)
 
         # Re-apply log level if it changed
         if new_config.log_level != old_log_level:

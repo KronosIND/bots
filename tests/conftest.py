@@ -60,6 +60,7 @@ def meaning_check(monkeypatch):
     check = StandInCheck()
     monkeypatch.setattr(content_safety, "_ask_model", check)
     monkeypatch.setattr(content_safety, "_gateway", {"url": "", "token": ""})
+    monkeypatch.setattr(content_safety, "_check_timeout", dict(content_safety._check_timeout))
     return check
 
 

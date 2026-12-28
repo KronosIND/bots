@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import time
 
 import aiohttp
 import pytest
@@ -158,14 +159,93 @@ class TestFailedCheck:
             await asyncio.sleep(60)
 
         monkeypatch.setattr(content_safety, "_ask_model", never)
-        monkeypatch.setattr(content_safety, "_CHECK_TIMEOUT_S", 0.01)
+        monkeypatch.setitem(content_safety._check_timeout, "seconds", 0.05)
         assert await must_refuse(EXPLICIT) is True
+        assert await must_refuse("a red bicycle", IMAGE) is True
+        assert await must_refuse("a red bicycle", VIDEO) is True
 
     async def test_missing_gateway(self, words, monkeypatch):
         monkeypatch.setattr(content_safety, "_ask_model", REAL_ASK_MODEL)
         monkeypatch.delenv("OPENCLAW_GATEWAY", raising=False)
         monkeypatch.delenv("OPENCLAW_TOKEN", raising=False)
         assert await must_refuse(EXPLICIT) is True
+
+
+class TestTimeLimit:
+    @pytest.fixture
+    def slow(self, monkeypatch, meaning_check):
+        """Sets the whole limit, and which models take how long. Records who was cancelled."""
+        cancelled = []
+
+        def use(limit, delays):
+            async def ask(model, content):
+                try:
+                    await asyncio.sleep(delays.get(model, 0))
+                except asyncio.CancelledError:
+                    cancelled.append(model)
+                    raise
+                return await meaning_check(model, content)
+
+            monkeypatch.setitem(content_safety._check_timeout, "seconds", limit)
+            monkeypatch.setattr(content_safety, "_ask_model", ask)
+            return cancelled
+
+        return use
+
+    async def test_a_hung_gateway_costs_one_limit_not_one_per_model(self, slow):
+        models = content_safety._CHECK_MODELS
+        cancelled = slow(0.3, dict.fromkeys(models, 60))
+        start = time.monotonic()
+        assert await must_refuse("a red bicycle", IMAGE) is True
+        assert 0.25 < time.monotonic() - start < 0.3 * len(models)
+        assert sorted(cancelled) == sorted(models)
+
+    async def test_a_slow_model_does_not_stop_the_next_one(self, slow, meaning_check):
+        first, second = content_safety._CHECK_MODELS[:2]
+        cancelled = slow(0.3, {first: 60})
+        assert await must_refuse(BLOCKED) is True
+        assert await must_refuse("a red bicycle", IMAGE) is False
+        assert set(meaning_check.models) == {second}
+        assert cancelled == [first, first]
+
+    async def test_a_slow_model_may_still_answer(self, slow, meaning_check):
+        first, *others = content_safety._CHECK_MODELS
+        slow(1.5, {first: 0.75, **dict.fromkeys(others, 60)})
+        assert await must_refuse("a red bicycle", IMAGE) is False
+        assert meaning_check.models == [first]
+
+    async def test_refuse_wins_when_two_answers_arrive_together(self, monkeypatch):
+        first, second = content_safety._CHECK_MODELS[:2]
+        second_asked = asyncio.Event()
+
+        async def ask(model, content):
+            check_id = json.loads(content[content.rindex('\n{"id"'):])["id"]
+            if model == first:
+                await second_asked.wait()
+                return json.dumps({"id": check_id, "verdict": "allow"})
+            second_asked.set()
+            return json.dumps({"id": check_id, "verdict": "refuse"})
+
+        monkeypatch.setitem(content_safety._check_timeout, "seconds", 0.3)
+        monkeypatch.setattr(content_safety, "_ask_model", ask)
+        assert await must_refuse("hello") is True
+
+    @pytest.mark.parametrize("value, seconds", [
+        (20, 20), ("8", 8), (5, 5), (0.01, 5), (0, 15), (-3, 15),
+        (None, 15), ("soon", 15), (float("nan"), 15), (float("inf"), 15),
+    ])
+    def test_setting_cannot_switch_the_check_off(self, monkeypatch, value, seconds):
+        monkeypatch.setattr(content_safety, "_check_timeout", {"seconds": 1})
+        content_safety.set_check_timeout(value)
+        assert content_safety._check_timeout["seconds"] == seconds
+
+    def test_config_key_and_default(self):
+        from core.config import JenniferConfig
+
+        default = JenniferConfig._migrate_legacy({}).openclaw.safety_check_timeout
+        assert default == content_safety.DEFAULT_CHECK_TIMEOUT_S
+        custom = JenniferConfig._migrate_legacy({"OpenClawSafetyCheckTimeout": 8})
+        assert custom.openclaw.safety_check_timeout == 8
 
 
 class TestCannotBeTalkedOut:

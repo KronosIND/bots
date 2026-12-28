@@ -17,6 +17,7 @@ from bot.commands import handlers
 from core.config import JenniferConfig
 from core.persistent_queue import Task
 from tests.fixtures.web_mocks import skip_sleeps
+from utils import content_safety
 
 CHANNEL = 7
 USER = 1
@@ -336,6 +337,10 @@ class TestLifecycle:
         setup.assert_not_called()
         bot._on_config_reload(JenniferConfig(name="Renamed", log_level="DEBUG"))
         assert setup.call_args.kwargs["log_level"] == "DEBUG"
+
+    async def test_reload_applies_the_safety_check_timeout(self, bot):
+        bot._on_config_reload(JenniferConfig(openclaw={"safety_check_timeout": 9}))
+        assert content_safety._check_timeout["seconds"] == 9
 
     async def test_hourly_cleanup(self, bot, app_dir):
         videos = app_dir / "data" / "videos"

@@ -56,6 +56,7 @@
     "OpenClawModelEndpointType": "openai",
     "OpenClawModelEndpoint": "",
     "OpenClawtimeout": 600,
+    "OpenClawSafetyCheckTimeout": 15,
     "OpenClawStream": false,
     "OpenClawAsync": true,
     "OpenClawContextWindow": 10240,
