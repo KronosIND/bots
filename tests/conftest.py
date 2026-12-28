@@ -64,6 +64,30 @@ def meaning_check(monkeypatch):
 
 
 # =============================================================================
+# Network and Service Isolation
+# =============================================================================
+
+@pytest.fixture
+def web(monkeypatch):
+    """Replace aiohttp.ClientSession. Requests without a route fail like a dead host."""
+    import aiohttp
+
+    from tests.fixtures.web_mocks import FakeWeb
+
+    fake = FakeWeb()
+    monkeypatch.setattr(aiohttp, "ClientSession", fake)
+    return fake
+
+
+@pytest.fixture(autouse=True)
+def fresh_services(monkeypatch):
+    """Failures one test records must not make a service look down in the next."""
+    from core.service_health import ServiceRegistry
+
+    monkeypatch.setattr(ServiceRegistry, "_services", {})
+
+
+# =============================================================================
 # Temporary Directory Fixtures
 # =============================================================================
 

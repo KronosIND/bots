@@ -395,6 +395,7 @@ async def handle_load_model_command(
         # will detect a mismatch and issue the backend switch request.
         original_model = config.sd.model
         config.sd.model = model_name
+        result = None
         try:
             result = await check_current_model(config, message, load_msg)
         finally:

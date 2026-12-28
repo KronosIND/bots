@@ -2,6 +2,7 @@ import aiohttp
 import logging
 import json
 import asyncio
+import copy
 import os
 import re
 import uuid
@@ -593,7 +594,8 @@ class OpenClawClient:
             logging.info(f"Model routed for {user_name}: {decision.model} ({decision.reason})")
             
             # Update config with routed model
-            config = config.copy()
+            # (deep, because a shallow copy of JenniferConfig shares its nested settings)
+            config = copy.deepcopy(config)
             config["OpenClawmodel"] = decision.model
 
             # Store routing info for potential fallback
