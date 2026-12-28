@@ -8,11 +8,15 @@ import aiohttp
 import discord.ext
 import pytest
 
+import core.history
 from core.config import JenniferConfig, VideoConfig
 from core.persistent_queue import Task
+from integrations.ai_interface import AIRequest
+from integrations.text_generation import openai_provider
 from tests.fixtures.safety_mocks import BLOCKED, TERM, FakeHTTP, placeholder_words
 from utils import content_safety, image_gen, openclaw, stable_diff, utility_functions
 from utils.content_safety import REFUSAL_MESSAGE, ContentRefused
+from utils.sanitization import get_sanitizer
 from utils.video_gen import VideoGenerator, _rate_limiters
 
 CONFIG = {
@@ -111,7 +115,7 @@ class TestChatFallbacks:
         create = AsyncMock(return_value=SimpleNamespace(
             choices=[SimpleNamespace(message=SimpleNamespace(content="a friendly reply"))]))
         api = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
-        monkeypatch.setattr(utility_functions, "AsyncOpenAI", lambda **kwargs: api)
+        monkeypatch.setattr(openai_provider, "AsyncOpenAI", lambda **kwargs: api)
         monkeypatch.setattr(utility_functions, "generate_openclaw_response",
                             AsyncMock(side_effect=RuntimeError("gateway down")))
         return create
@@ -149,11 +153,30 @@ class TestChatFallbacks:
 
     async def test_openclaw_refusal_is_final(self, client, http, config, message, monkeypatch):
         fallback = MagicMock()
-        monkeypatch.setattr(utility_functions, "AsyncOpenAI", fallback)
+        monkeypatch.setattr(openai_provider, "AsyncOpenAI", fallback)
         message.content = BLOCKED
         reply = await utility_functions.generate_response(config, 1, "Sam", {}, message)
         assert reply == [REFUSAL_MESSAGE]
         fallback.assert_not_called()
+
+
+    async def test_provider_used_directly(self, openai):
+        provider = openai_provider.OpenAITextProvider("http://llm.test", "k", "m")
+        with pytest.raises(ContentRefused):
+            await provider.generate(AIRequest(prompt=BLOCKED))
+        openai.assert_not_awaited()
+        openai.return_value.choices[0].message.content = BLOCKED
+        with pytest.raises(ContentRefused):
+            await provider.generate(AIRequest(prompt="hello"))
+
+    async def test_cached_answer_does_not_skip_the_check(self, openai, config, monkeypatch):
+        import core.cache
+
+        cached = AsyncMock(return_value="an old answer")
+        monkeypatch.setattr(core.cache.cache_manager, "get", cached)
+        reply = await utility_functions.generate_response(config, 1, "Sam", {}, prompt=BLOCKED)
+        assert reply == [REFUSAL_MESSAGE]
+        cached.assert_not_awaited()
 
 
 class TestVoice:
@@ -273,7 +296,7 @@ class TestVideo:
         generator.backend.generate.assert_not_awaited()
         assert http.requests == []
 
-    async def test_queued_video_is_judged_with_the_conversation(self, message, meaning_check):
+    async def test_queued_video_is_judged_with_the_conversation(self, message, meaning_check, monkeypatch):
         from bot.client import JenniferBot
 
         meaning_check.refuses = lambda m: m["kind"] == "video" and "PART-ONE" in str(m["conversation"])
@@ -281,7 +304,8 @@ class TestVideo:
         message.channel.fetch_message = AsyncMock(return_value=status)
         bot = JenniferBot.__new__(JenniferBot)
         bot.config = JenniferConfig(video=VideoConfig(zai_api_key="k"))
-        bot.user_message_histories = {"1": user_says("PART-ONE")}
+        monkeypatch.setattr(core.history.history_manager, "get_history",
+                            AsyncMock(return_value=user_says("PART-ONE")))
         bot.get_channel = lambda channel_id: message.channel
         task = Task(id=1, type="video", user_id=1, created_at=0.0,
                     payload={"channel_id": 7, "message_id": 5, "prompt": "go on", "user_name": "Sam"})
@@ -300,9 +324,11 @@ class TestDiscordEntry:
 
         bot = JenniferBot.__new__(JenniferBot)
         bot.config = JenniferConfig(allowed_channels=[7])
+        bot.sanitizer = get_sanitizer(bot.config)
+        bot._connection = MagicMock()
         bot.message_queue = MagicMock(put=AsyncMock())
         message.content = f"TestBot {TERM}"
-        await bot._process_incoming_message(message)
+        await bot.on_message(message)
         message.channel.send.assert_awaited_once_with(REFUSAL_MESSAGE)
         bot.message_queue.put.assert_not_awaited()
 

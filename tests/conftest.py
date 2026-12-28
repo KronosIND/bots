@@ -4,16 +4,14 @@ Pytest configuration and shared fixtures for Jennifer bot tests.
 
 import asyncio
 import json
-import logging
-import os
+import shutil
+import tempfile
+from collections.abc import Generator
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock
+
 import pytest
 import pytest_asyncio
-import tempfile
-import shutil
-from pathlib import Path
-from unittest.mock import MagicMock, AsyncMock, patch
-from typing import Generator, AsyncGenerator
-
 
 # =============================================================================
 # Event Loop Fixture (for async tests)
@@ -25,26 +23,6 @@ def event_loop():
     loop = asyncio.get_event_loop_policy().new_event_loop()
     yield loop
     loop.close()
-
-
-# =============================================================================
-# Logging Isolation
-# =============================================================================
-
-@pytest.fixture(autouse=True)
-def restore_root_logging():
-    """Undo setup_logging() so its handlers don't leak into later tests."""
-    root = logging.getLogger()
-    handlers, level = root.handlers[:], root.level
-    yield
-    for handler in root.handlers[:]:
-        if handler not in handlers:
-            root.removeHandler(handler)
-            handler.close()
-    for handler in handlers:
-        if handler not in root.handlers:
-            root.addHandler(handler)
-    root.setLevel(level)
 
 
 # =============================================================================
@@ -334,7 +312,7 @@ def mock_admin_member():
 async def temp_queue(temp_data_dir: Path):
     """Create a temporary persistent queue for testing."""
     from core.persistent_queue import PersistentQueue
-    
+
     db_path = temp_data_dir / "test_queue.db"
     queue = PersistentQueue(str(db_path), max_retries=2)
     await queue.initialize()
@@ -351,7 +329,7 @@ async def temp_queue(temp_data_dir: Path):
 async def temp_task_manager(temp_data_dir: Path):
     """Create a temporary task manager for testing."""
     from core.persistent_queue import TaskManager
-    
+
     manager = TaskManager(str(temp_data_dir))
     yield manager
 
@@ -389,5 +367,5 @@ def pytest_collection_modifyitems(config, items):
             item.add_marker(pytest.mark.config)
         elif "test_queue" in item.nodeid:
             item.add_marker(pytest.mark.queue)
-        if "/integration/" in item.nodeid:
+        elif "/integration/" in item.nodeid:
             item.add_marker(pytest.mark.integration)
