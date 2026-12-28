@@ -1,20 +1,53 @@
 """
 Standalone worker entrypoint for Jennifer Bot.
 Enables running image, video, or message workers as separate processes.
+
+Each worker:
+* claims tasks from the shared SQLite queues in ``data/`` (the bot process
+  enqueues them; see ``core.persistent_queue``), and
+* logs in to Discord over HTTP before processing anything, because every task
+  resolves channels and posts results through the Discord API. It does not
+  open a gateway connection, so it never receives or answers messages itself.
 """
 
 import argparse
 import asyncio
 import logging
 
-from bot.client import JenniferBot
-from core.config import load_config
+from bot.client import WORKER_TYPES, JenniferBot
+from core.config import JenniferConfig, load_config
 from core.logging_config import setup_logging
+
+logger = logging.getLogger(__name__)
+
+
+async def run_worker(
+    worker_type: str,
+    config: JenniferConfig,
+    config_path: str,
+    bot_cls=JenniferBot,
+) -> None:
+    """Authenticate with Discord, process ``worker_type`` tasks, then clean up."""
+    token = (config.discord_token or "").strip()
+    if not token:
+        raise SystemExit(
+            "discord_token is not set; standalone workers need it to reach Discord"
+        )
+
+    bot = bot_cls(config, config_path=config_path, worker_mode=worker_type)
+    try:
+        # HTTP-only login: installs the token and runs setup_hook (queues,
+        # history, Redis). No gateway session is opened.
+        await bot.login(token)
+        logger.info(f"Logged in to Discord as {bot.user}; starting {worker_type} worker")
+        await bot.run_standalone_worker(worker_type)
+    finally:
+        await bot.close()
 
 
 async def main():
     parser = argparse.ArgumentParser(description="Jennifer Worker Process")
-    parser.add_argument("--type", required=True, choices=["image", "video", "message"], help="Worker type")
+    parser.add_argument("--type", required=True, choices=list(WORKER_TYPES), help="Worker type")
     parser.add_argument("--config", default="config/config.json", help="Path to config file")
     args = parser.parse_args()
 
@@ -27,26 +60,9 @@ async def main():
         app_name=f"jennifer-worker-{args.type}"
     )
 
-    logger = logging.getLogger(__name__)
     logger.info(f"Starting {args.type} worker process...")
+    await run_worker(args.type, config, args.config)
 
-    # Create a minimal bot instance for worker context
-    # Note: In a true decoupled architecture, we'd avoid the full Bot class here,
-    # but for this migration, we'll reuse the existing worker methods.
-    bot = JenniferBot(config, config_path=args.config)
-
-    # Initialize necessary components
-    await bot.task_manager.initialize_all()
-    from core.history import history_manager
-    await history_manager.initialize()
-
-    # Start the specific worker
-    if args.type == "image":
-        await bot._image_worker()
-    elif args.type == "video":
-        await bot._video_worker()
-    elif args.type == "message":
-        await bot._message_worker()
 
 if __name__ == "__main__":
     try:

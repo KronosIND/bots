@@ -11,6 +11,7 @@ from integrations.image_generation import (
     create_adapter,
 )
 from integrations.image_generation.base_adapter import DEFAULT_GENERATION_TIMEOUT
+from utils import content_safety
 from utils.sanitization import contains_prohibited_minor_content
 from utils.ssl_config import SSLConfigManager
 
@@ -82,6 +83,10 @@ async def generate_image_with_sd(prompt: str) -> str:
 
     if not config["SDURL"]:
         return "Error: SD_API_URL environment variable not set"
+
+    full_prompt = f"{config['SDPositivePrompt']} {prompt}"
+    if await content_safety.must_refuse(full_prompt, content_safety.IMAGE):
+        return f"Error: {content_safety.REFUSAL_MESSAGE}"
 
     try:
         adapter = create_adapter(config.get("SDBackend", "automatic1111"), config)

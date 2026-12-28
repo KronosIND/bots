@@ -610,7 +610,9 @@ class TestQueueEdgeCases:
         await queue.put(task)
         retrieved = await queue.get()
 
-        assert retrieved.created_at == 0.0
+        # The queue stamps insertion time so every process sees the same value.
+        assert retrieved.created_at == task.created_at
+        assert retrieved.created_at > 0.0
 
     async def test_nested_payload(self, temp_data_dir: Path):
         """Test handling deeply nested payload."""

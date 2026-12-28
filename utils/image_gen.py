@@ -19,6 +19,7 @@ from integrations.image_generation.base_adapter import (
 	decode_base64_image,
 	request_kwargs,
 )
+from utils import content_safety
 from utils.rate_limiter import RateLimiterManager
 from utils.sanitization import contains_prohibited_minor_content
 from utils.ssl_config import SSLConfigManager
@@ -29,7 +30,7 @@ from utils.utility_functions import (
 tracer = get_tracer()
 _rate_manager = RateLimiterManager()
 
-REFUSAL_MESSAGE = "I can't help with that."
+REFUSAL_MESSAGE = content_safety.REFUSAL_MESSAGE
 DEFAULT_UPLOAD_LIMIT_BYTES = 10 * 1024 * 1024
 _UPLOAD_SAFETY_MARGIN_BYTES = 64 * 1024
 _OPTIONS_TIMEOUT = 30.0
@@ -66,6 +67,10 @@ async def handle_image_generation(config, message, user_message_histories, bot, 
 	user_id = message.author.id
 	try:
 		channel = message.channel
+
+		if contains_prohibited_minor_content(message.content):
+			await _safe_edit(draw_msg, content=content_safety.REFUSAL_MESSAGE)
+			return
 
 		sd_health = ServiceRegistry.get("sd_backend")
 		if not sd_health.is_available:
@@ -111,6 +116,8 @@ async def handle_image_generation(config, message, user_message_histories, bot, 
 			openai_response = await generate_openai_response(
 				config, user_id, user_message_histories, message, prompt, upscale, additional_instructions
 			)
+			if openai_response == [content_safety.REFUSAL_MESSAGE]:
+				raise content_safety.ContentRefused()
 			final_prompt = normalize_generated_prompt(openai_response)
 			caption = None
 			if is_error_prompt(final_prompt):
@@ -132,8 +139,17 @@ async def handle_image_generation(config, message, user_message_histories, bot, 
 				await _safe_edit(draw_msg, content=REFUSAL_MESSAGE)
 				return
 
-			image = await generate_image(config, final_prompt, upscale)
+			# The conversation goes along so the prompt is judged in context.
+			if user_message_histories is not None:
+				history = list(user_message_histories.get(str(user_id), []))
+			else:
+				from core.history import history_manager
+				history = list(await history_manager.get_history(str(user_id)))
+			history.append({'role': 'user', 'content': message.content})
+			image = await generate_image(config, final_prompt, upscale, history=history)
 			await send_image_response(message, image, caption, draw_msg)
+	except content_safety.ContentRefused as refusal:
+		await _safe_edit(draw_msg, content=str(refusal))
 	except ProhibitedContentError:
 		logging.warning(f"Refused prohibited image prompt for user {user_id}")
 		await _safe_edit(draw_msg, content=REFUSAL_MESSAGE)
@@ -226,13 +242,13 @@ def is_error_prompt(prompt_text):
 	return prompt_text.lower().startswith(_ERROR_PROMPT_PREFIXES)
 
 
-async def generate_image(config, prompt, upscale):
+async def generate_image(config, prompt, upscale, history=None):
 	try:
 		normalized_prompt = normalize_generated_prompt(prompt)
 		if is_error_prompt(normalized_prompt):
 			raise ValueError(f"Invalid SD prompt generated: {normalized_prompt}")
 
-		image = await stable_diffusion_generate_image(config, normalized_prompt, upscale=upscale)
+		image = await stable_diffusion_generate_image(config, normalized_prompt, upscale=upscale, history=history)
 		if image is None:
 			raise ValueError("Failed to generate image in generate_image.")
 		logging.info("Image generated successfully in generate_image.")
@@ -347,7 +363,7 @@ async def _generate_with_backend(adapter, json_payload):
 		tracer.end_span(span_id, status, error)
 
 
-async def stable_diffusion_generate_image(config, prompt, upscale, seed=None):
+async def stable_diffusion_generate_image(config, prompt, upscale, seed=None, history=None):
 	"""
 	Generate image using the configured backend with tracing.
 
@@ -356,10 +372,16 @@ async def stable_diffusion_generate_image(config, prompt, upscale, seed=None):
 	backend output is not reproducible.
 
 	Raises:
-		ProhibitedContentError: If the prompt is refused by the safety filter.
+		ProhibitedContentError: If the prompt is refused by the word filter.
+		ContentRefused: If content_safety refuses the full prompt. This runs before
+			the image cache, so a cached image is never returned unchecked.
 	"""
 	if contains_prohibited_minor_content(prompt if isinstance(prompt, str) else str(prompt)):
 		raise ProhibitedContentError("Prompt refused by safety filter")
+	full_prompt = " ".join(
+		part for part in (str(config.get("SDPositivePrompt") or ""), content_safety.as_text(prompt)) if part.strip()
+	)
+	await content_safety.ensure_allowed(full_prompt, content_safety.IMAGE, history=history)
 
 	span_id = tracer.start_span("sd_generate_image", "image_gen",
 	                            attributes={"backend": config.get("SDBackend", "unknown"),
@@ -399,36 +421,6 @@ async def stable_diffusion_generate_image(config, prompt, upscale, seed=None):
 		raise
 	finally:
 		tracer.end_span(span_id, status, error)
-
-
-async def make_api_call_with_adapter(adapter, config, json_payload):
-	"""
-	Make API call using the adapter's endpoint configuration.
-	
-	Args:
-		adapter: The image generation adapter
-		config: Configuration dictionary
-		json_payload: The payload to send
-		
-	Returns:
-		API response dictionary or None on error
-	"""
-	try:
-		async with aiohttp.ClientSession() as session:
-			url = adapter.get_generation_endpoint()
-			ssl_context = SSLConfigManager.get_ssl_context(url)
-
-			async with session.post(
-				url=url, json=json_payload, **request_kwargs(ssl_context, DEFAULT_GENERATION_TIMEOUT)
-			) as response:
-				response.raise_for_status()
-				return await response.json()
-	except (aiohttp.ClientError, asyncio.TimeoutError) as e:
-		logging.error(f"HTTP error occurred: {e}")
-		return None
-	except Exception as e:
-		logging.error(f"An error occurred: {e}")
-		return None
 
 
 async def fetch_options(config, adapter=None):
@@ -601,30 +593,6 @@ def prepare_json_payload(config, prompt, upscale):
 		error_message = f"An error occurred while preparing JSON payload: {str(e)}"
 		logging.error(error_message)
 		raise RuntimeError(error_message) from e
-
-
-# Legacy function - kept for backward compatibility
-# Use make_api_call_with_adapter() instead for new code
-async def make_api_call(config, json_payload):
-	"""
-	Make API call to generate image (legacy function).
-	
-	This function is kept for backward compatibility.
-	New code should use make_api_call_with_adapter() instead.
-	
-	Args:
-		config: Configuration dictionary
-		json_payload: The payload to send
-		
-	Returns:
-		API response dictionary or None on error
-	"""
-	try:
-		adapter = create_adapter_from_config(config)
-		return await make_api_call_with_adapter(adapter, config, json_payload)
-	except Exception as e:
-		logging.error(f"An error occurred in make_api_call: {e}")
-		return None
 
 
 def process_response(response, adapter=None):

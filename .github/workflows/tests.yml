@@ -18,8 +18,9 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64]
     strategy:
+      fail-fast: false
       matrix:
         python-version: ['3.11', '3.12']
 
@@ -77,7 +78,7 @@ jobs:
         fail_ci_if_error: false
 
   integration:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64]
     needs: test
     if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
 
@@ -101,5 +102,4 @@ jobs:
 
     - name: Run integration tests
       run: |
-        pytest tests/integration -v --tb=short -m "integration" || true
-      continue-on-error: true
+        pytest tests/integration -v --tb=short -m "integration"

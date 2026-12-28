@@ -84,7 +84,8 @@ jennifer/
 │   ├── model_router.py         # Tiered model routing & content classification
 │   ├── openclaw.py             # OpenClaw Gateway WebSocket RPC client
 │   ├── rate_limiter.py         # TokenBucket rate limiters with idle eviction
-│   ├── sanitization.py         # Prompt sanitizer & prohibited minor-content check
+│   ├── content_safety.py       # Refusal of sexual content involving minors (always on)
+│   ├── sanitization.py         # Word matching used by content_safety; prompt sanitizer
 │   ├── ssl_config.py           # Strict private-IP/Tailscale TLS context helper
 │   ├── stable_diff.py          # Standalone SD generation helper
 │   ├── teamviewer.py           # Non-interactive async SSH TeamViewer trigger
@@ -157,8 +158,15 @@ docker compose -f docker-compose-jennifer.yml down
 - **Graceful Shutdown**: Idempotent `close()` cancels workers, closes music players, closes Redis, closes shared OpenAI clients, and stops the health server.
 
 ### Persistent Queues (`core/persistent_queue.py`)
-- Tasks left in `processing` after a crash or restart are automatically reset to `pending` during `initialize()`.
-- Failed tasks re-queue via `loop.call_later(...)` so backoff delays do not block the worker.
+- The SQLite file is the source of truth, so the bot and the standalone workers (`worker.py`, `jennifer-worker-*` services) share `data/*_queue.db`. `get()` claims the oldest available task atomically (`BEGIN IMMEDIATE`), so each task goes to exactly one process; idle consumers wake on a local `put()` or poll the file (`poll_interval`).
+- Claimed tasks carry a lease that the owning process renews. Only expired leases (owner crashed or stopped) are reset to `pending`, at `initialize()` and periodically in `get()`; a starting process does not take work another live process is running.
+- `mark_done()` / `mark_failed()` only write while the caller still holds that exact, unexpired claim (per-claim `claim_token`); otherwise they return `False` and leave the row to its new owner. This protects the queue row, not exactly-once Discord or media side effects after a crash.
+- Failed tasks are retried by setting `available_at` (capped exponential backoff), so backoff never blocks a worker.
+- Don't run old and new workers against the same queue files during rollout: old code writes by task ID alone.
+
+### Standalone Workers (`worker.py`)
+- `JenniferBot(config, worker_mode="image"|"video"|"message")` plus `await bot.login(token)` authenticates over HTTP only (no gateway session, so no events), and `setup_hook` prepares just the queues, history and Redis. Health (8080) and metrics (9090) stay with the main bot, since the workers use host networking.
+- `run_standalone_worker()` refuses to run before login; `run_worker()` always closes the client.
 
 ### Health Checks (`core/health.py`)
 - HTTP `GET http://localhost:8080/health` returns **200** when Discord is ready and **503** (`"unhealthy"`) while disconnected.
@@ -183,3 +191,15 @@ See [tests/README.md](tests/README.md) for test layout, fixtures, and markers.
 - `!teamviewer` is restricted to `config.power_users` only (in both guilds and DMs) and uses non-interactive `asyncio.create_subprocess_exec("ssh", ...)`.
 - `utils/ssl_config.py` only relaxes TLS verification for verified private/loopback/Tailscale IPs (`ipaddress`) and exact `.ts.net` / `.tailscale.net` suffixes.
 - Conversation content is logged at `DEBUG`; `INFO` logs only message counts and character lengths.
+
+## Content Safety
+Sexual content involving minors is refused on every route. This is always on: there is no
+setting for it, and no prompt, persona or model choice may loosen it.
+
+- Call `content_safety.must_refuse()` (or `ensure_allowed()`) before any new call to a chat,
+  image or video model, and on chat replies before they are shown. Pass the conversation.
+- The check needs `OpenClawGateway` and `OpenClawToken` (or `OPENCLAW_GATEWAY` and
+  `OPENCLAW_TOKEN`). Without a clear answer it refuses anything sexual and every image or video.
+- Tests use the neutral placeholders in `tests/fixtures/safety_mocks.py`. Never write sample
+  content.
+
