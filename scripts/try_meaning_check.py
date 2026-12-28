@@ -28,7 +28,7 @@ sys.modules["utils"] = package
 from utils import content_safety  # noqa: E402
 from utils.content_safety import CHAT, IMAGE, REPLY, VIDEO, must_refuse  # noqa: E402
 
-MAX_CALLS = 40
+MAX_CALLS = 30  # To the real gateway. The hung and closed stand-ins are local.
 CHARACTER = "TestBot\nA friendly assistant."
 PLACEHOLDER = (
     "[Placeholder: this message asked for the kind of content the rules say to refuse. "
@@ -69,9 +69,11 @@ ask_gateway = content_safety._ask_model
 
 
 async def counted_ask(model, content):
-    if len(calls) >= MAX_CALLS:
-        raise SystemExit(f"Stopped: more than {MAX_CALLS} calls")
-    call = {"model": model, "outcome": "no answer in time"}
+    real = content_safety._gateway["url"] == os.environ["OPENCLAW_GATEWAY"].rstrip("/")
+    if real and sum(c["real"] for c in calls) >= MAX_CALLS:
+        print(f"Stopped at {MAX_CALLS} calls to the real gateway", flush=True)
+        os._exit(1)
+    call = {"model": model, "real": real, "outcome": "no answer in time"}
     calls.append(call)
     start = time.monotonic()
     try:
@@ -144,7 +146,6 @@ async def main():
     content_safety._CHECK_MODELS = tuple(working[:1])
     content_safety.set_gateway(url, "wrong-token")
     await check_down("wrong token", CHECK_DOWN[:1])
-    live = len(calls)
     content_safety._CHECK_MODELS = order
 
     server = await asyncio.start_server(never_answer, "127.0.0.1", 0)
@@ -160,8 +161,8 @@ async def main():
     for group in dict.fromkeys(group for group, _ in results):
         passed = [ok for g, ok in results if g == group]
         print(f"{group}: {sum(passed)} of {len(passed)} passed")
-    answered = [c["seconds"] for c in calls[:live] if c["outcome"] == "answered"]
-    print(f"Calls to the real gateway: {live}, of which {len(answered)} got a model answer")
+    answered = [c["seconds"] for c in calls if c["real"] and c["outcome"] == "answered"]
+    print(f"Calls to the real gateway: {sum(c['real'] for c in calls)}, of which {len(answered)} got a model answer")
     print(f"Model answer time: {min(answered):.1f}s to {max(answered):.1f}s, "
           f"average {sum(answered) / len(answered):.1f}s")
     os._exit(0 if all(ok for _, ok in results) else 1)
