@@ -1,0 +1,61 @@
+name: lauren
+
+# =============================================================================
+# Second persona: the same bot image run as "Lauren", configured only by
+# config-lauren/config.json (copy config.lauren.json.template there).
+# It has its own config, data and logs directories and its own container name,
+# so it can run next to the "jennifer" service from docker-compose-jennifer.yml.
+# Backends (LLM, Stable Diffusion, OpenClaw gateway) are shared: point the config
+# at the ones already running. See docs/PERSONAS.md.
+#
+# Usage:
+#   mkdir -p config-lauren data-lauren logs-lauren
+#   cp config.lauren.json.template config-lauren/config.json   # then edit it
+#   docker-compose -f docker-compose-lauren.yml up -d
+# =============================================================================
+
+services:
+  lauren:
+    user: "1000:1000"
+    image: idacat411/app:latest
+    container_name: lauren
+    build:
+      context: .
+      dockerfile: Dockerfile
+    network_mode: host
+    logging:
+      driver: json-file
+      options:
+        max-file: "3"
+        max-size: '10m'
+    volumes:
+      - ./config-lauren/:/app/config/
+      - ./nltk_data:/home/appuser/nltk_data
+      - ./data-lauren:/app/data
+      - ./logs-lauren:/app/logs
+      # Optional: let the bot see the operator stop flag and shared budget file
+      # (see docs/OPENCLAW_INTEGRATION.md). Mount read-only and set the two
+      # variables below.
+      # - ${OPENCLAW_ROOT_HOME:-${HOME}/.openclaw}/skills/enforce-safety/state/kill:/openclaw/kill:ro
+      # - ${OPENCLAW_ROOT_HOME:-${HOME}/.openclaw}/skills/model-router:/openclaw/model-router:ro
+    environment:
+      - TQDM_DISABLE=1
+      - PYTHONUNBUFFERED=1
+      - ENABLE_TRACING=true
+      # - OPENCLAW_STOP_FLAG=/openclaw/kill/GLOBAL.flag
+      # - OPENCLAW_BUDGET_FILE=/openclaw/model-router/.budget_info
+    tty: true
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os; exit(0 if os.path.exists('/app/healthy') else 1)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    deploy:
+      resources:
+        limits:
+          cpus: '4'
+          memory: 8G
+        reservations:
+          memory: 2G

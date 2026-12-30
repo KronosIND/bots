@@ -57,6 +57,7 @@ jennifer/
 │   ├── music.py               # Music playback utilities
 │   ├── model_router.py        # Intelligent model selection
 │   ├── content_safety.py      # Refusal of sexual content involving minors (always on)
+│   ├── operator_state.py      # Operator stop flag + shared budget file readers
 │   ├── sanitization.py        # Word matching used by content_safety
 │   └── discord-ext-voice-recv/ # Custom discord.py voice extension
 │
@@ -286,6 +287,22 @@ setting for it, and no prompt, persona or model choice may loosen it.
   `OPENCLAW_TOKEN`). Without a clear answer it refuses anything sexual and every image or video.
 - Tests use the neutral placeholders in `tests/fixtures/safety_mocks.py`. Never write sample
   content.
+
+### Operator Stop Flag and Shared Budget
+`utils/operator_state.py` reads two files shared with the OpenClaw skills (details in
+`docs/OPENCLAW_INTEGRATION.md`); the bot never writes them.
+
+- Call `operator_state.is_paused()` / `ensure_not_paused()` next to every content-safety call
+  that precedes a new chat, image or video generation. While the stop flag exists, reply with
+  `operator_state.PAUSED_MESSAGE` and start nothing. This is in addition to content safety,
+  never instead of it.
+- Budget figures come from `operator_state.read_budget()`; tiers are `highspeed`,
+  `intelligence`, `uncensored`.
+- Tests get an empty temp `OPENCLAW_ROOT_HOME` from the autouse `operator_files` fixture.
+
+### Personas
+The persona (name, prompt, voice) is configuration only; see `docs/PERSONAS.md` and
+`config.lauren.json.template`. Do not hard-code a bot name in new code; use `config["Name"]`.
 
 ### Adding a New Integration
 1. Create module in `integrations/` or `utils/`
