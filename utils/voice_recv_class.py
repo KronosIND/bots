@@ -58,7 +58,8 @@ class VoiceRecvClient(voice_recv.VoiceRecvClient):
         """Handle audio processing with speech recognition."""
         def on_speech_recognized(user, text):
             bot_name = self.config.get("Name", "Jennifer").lower()
-            logger.info(f"Speech recognized: {text}")
+            logger.info(f"Speech recognized: {len(text)} chars")
+            logger.debug(f"Speech recognized: {text}")
             if bot_name in text.lower():
                 asyncio.run_coroutine_threadsafe(
                     self.process_recognized_speech(text, ctx),

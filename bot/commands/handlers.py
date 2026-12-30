@@ -164,7 +164,12 @@ async def handle_command(
         await message.channel.send(REFUSAL_MESSAGE)
         return True
     
-    logger.info(f"Processing command: '{command}' from user {user_id}")
+    # Command name and size only at INFO; arguments are user text.
+    logger.info(
+        f"Processing command: '{command.split(maxsplit=1)[0] if command.split() else ''}' "
+        f"({len(command)} chars) from user {user_id}"
+    )
+    logger.debug(f"Processing command: '{command}' from user {user_id}")
     command_lower = command.lower()
     
     # Update active user tracking
@@ -1090,7 +1095,11 @@ async def handle_messages(
             return
         
         # Process the message (OnlyWhenCalled is False or bot name was mentioned)
-        logger.info(f"Processing message: {message.content[:50]}...")
+        logger.info(
+            f"Processing message {message.id} from user {message.author.id} "
+            f"({len(message.content)} chars)"
+        )
+        logger.debug(f"Processing message: {message.content[:50]}...")
         async with message.channel.typing():
             active_users[message.author.id] = current_time
             asyncio.create_task(

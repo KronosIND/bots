@@ -212,12 +212,26 @@ handlers = [
 
 ## Testing
 
-### No Formal Test Suite
-This project does **not** currently have automated tests. Testing is manual:
+### Automated Tests (pytest)
+There is a pytest suite under `tests/` (configured in `pytest.ini`, async tests via
+`pytest-asyncio` in auto mode). It runs offline: no Discord, gateway or model access.
 
-1. **Unit Testing**: Test individual utilities in Python REPL
-2. **Integration**: Run bot locally with test Discord server
-3. **Commands**: Verify each `!command` responds correctly
+```bash
+pip install -r requirements-dev.txt   # test tooling (plus the bot's requirements.txt)
+pytest                                # whole suite (tests/unit + tests/integration)
+make test                             # unit tests, skipping those marked slow
+make test-cov                         # unit tests with coverage
+```
+
+- `tests/unit/` mirrors the source tree (`bot/`, `core/`, `integrations/`, `utils/`);
+  `tests/integration/` covers config, queue and image-generation workflows.
+- Shared fixtures live in `tests/conftest.py` and `tests/fixtures/` (see `tests/README.md`).
+- Add or update tests with every behaviour change, and run the suite before committing.
+- Logging: chat messages, prompts and model replies are logged in full only at DEBUG; INFO
+  and above carry ids and sizes (`tests/unit/utils/test_log_privacy.py`).
+
+Discord, voice and the image/video backends are not exercised by the suite and still need a
+manual check:
 
 ### Manual Testing Checklist
 ```bash

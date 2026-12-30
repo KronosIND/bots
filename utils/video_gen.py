@@ -495,7 +495,8 @@ class VideoGenerator:
         filename = f"video_{timestamp}{user_suffix}_{safe_prompt}.mp4"
         output_path = str(Path(output_dir) / filename)
         
-        self.logger.info(f"Generating video: {prompt[:50]}...")
+        self.logger.info(f"Generating video: prompt of {len(prompt)} chars")
+        self.logger.debug(f"Generating video: {prompt[:50]}...")
         
         try:
             result_path = await self.backend.generate(

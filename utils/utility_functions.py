@@ -89,11 +89,21 @@ async def try_generate_response(client, config, user_id, discord_username, user_
 				messages.append({'role': 'user', 'content': formatted_content})
 				logging.info("Included current message with timestamp.")
 
-			logging.info(f"Sending data to {'OpenClaw' if use_openclaw else 'OpenAI'}: {messages}")
+			# Sizes and ids only at INFO; message text stays out of normal logs.
+			backend = 'OpenClaw' if use_openclaw else 'OpenAI'
+			logging.info(
+				f"Sending data to {backend}: user={user_id} messages={len(messages)} "
+				f"chars={sum(len(str(m.get('content', ''))) for m in messages)}"
+			)
+			logging.debug(f"Sending data to {backend}: {messages}")
 			if use_openclaw:
 				response = await generate_openclaw_response(config, user_id, discord_username, messages, context=history if prompt else None)
 				if response:
-					logging.info(f"OpenClaw Response: {response}")
+					logging.info(
+						f"OpenClaw Response: user={user_id} type={type(response).__name__} "
+						f"chars={len(response) if isinstance(response, str) else 'n/a'}"
+					)
+					logging.debug(f"OpenClaw Response: {response}")
 					if isinstance(response, str):
 						response = "".join(response)
 

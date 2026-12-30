@@ -63,7 +63,11 @@ async def handle_image_generation(config, message, user_message_histories, bot, 
 				return
 
 		async with channel.typing():
-			logging.info(f"Running image generation for message: {message.content}")
+			logging.info(
+				f"Running image generation for message {message.id} from user {user_id} "
+				f"({len(message.content)} chars)"
+			)
+			logging.debug(f"Running image generation for message: {message.content}")
 			bot_name = config["Name"]
 			prompt, upscale, additional_instructions = parse_prompt(message.content, bot_name, config)
 
@@ -127,7 +131,7 @@ def parse_prompt(prompt, bot_name, config):
 		if sd_instruction:
 			prompt = sd_instruction + prompt
 
-		logging.info(prompt)
+		logging.debug(prompt)
 		return prompt, upscale, []
 	except Exception as e:
 		logging.error("An error occurred during prompt parsing: " + str(e))
