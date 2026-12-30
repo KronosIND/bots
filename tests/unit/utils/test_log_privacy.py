@@ -1,9 +1,12 @@
 """Chat text and model replies stay out of INFO logs (sizes and ids only)."""
 
+import logging
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-from utils import utility_functions
+from core.config import VideoConfig
+from utils import content_safety, utility_functions, video_gen
 
 USER_TEXT = "UNIQUE-USER-MESSAGE-TEXT"
 REPLY_TEXT = "UNIQUE-MODEL-REPLY-TEXT"
@@ -43,3 +46,47 @@ class TestGenerateResponseLogging:
         debug = _records(caplog, "DEBUG")
         assert USER_TEXT in debug
         assert REPLY_TEXT in debug
+
+
+PROMPT_TEXT = "zebrawalrus quokka prompt"
+
+
+class TestVideoLogging:
+    async def test_prompt_is_in_neither_the_filename_nor_info_logs(
+        self, monkeypatch, caplog, tmp_path
+    ):
+        monkeypatch.setattr(content_safety, "ensure_allowed", AsyncMock())
+        monkeypatch.setattr(video_gen, "_rate_limiters", {})
+        generator = video_gen.VideoGenerator(VideoConfig(backend="zai", zai_api_key="test"))
+
+        async def fake_generate(prompt, output_path, image_path=None, **kwargs):
+            Path(output_path).write_bytes(b"12345")
+            return output_path
+
+        monkeypatch.setattr(generator.backend, "generate", fake_generate)
+        with caplog.at_level(logging.DEBUG):
+            path = await generator.generate(PROMPT_TEXT, output_dir=str(tmp_path), user_id=7)
+
+        name = Path(path).name
+        assert name.startswith("video_") and "_user7_" in name and name.endswith(".mp4")
+        assert "zebrawalrus" not in name and "quokka" not in name
+        info = _records(caplog, "INFO")
+        assert "zebrawalrus" not in info and str(tmp_path) not in info
+        assert "bytes=5" in info
+        assert path in _records(caplog, "DEBUG")
+
+    async def test_two_videos_in_the_same_second_get_different_names(
+        self, monkeypatch, tmp_path
+    ):
+        monkeypatch.setattr(content_safety, "ensure_allowed", AsyncMock())
+        monkeypatch.setattr(video_gen, "_rate_limiters", {})
+        monkeypatch.setattr(video_gen.time, "time", lambda: 1000.0)
+        generator = video_gen.VideoGenerator(VideoConfig(backend="zai", zai_api_key="test"))
+
+        async def fake_generate(prompt, output_path, image_path=None, **kwargs):
+            return output_path
+
+        monkeypatch.setattr(generator.backend, "generate", fake_generate)
+        first = await generator.generate(PROMPT_TEXT, output_dir=str(tmp_path))
+        second = await generator.generate(PROMPT_TEXT, output_dir=str(tmp_path))
+        assert first != second

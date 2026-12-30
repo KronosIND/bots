@@ -16,6 +16,7 @@ import io
 import json
 import logging
 import time
+import uuid
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Optional, Dict, Any
@@ -284,7 +285,8 @@ class ZAIVideoBackend(VideoBackend):
                     Path(output_path).write_bytes, b"".join(chunks)
                 )
         
-        self.logger.info(f"Downloaded video to: {output_path}")
+        self.logger.info(f"Downloaded video: bytes={sum(map(len, chunks))}")
+        self.logger.debug(f"Downloaded video to: {output_path}")
     
     async def health_check(self) -> Dict[str, Any]:
         """Check Z.AI API health."""
@@ -489,10 +491,10 @@ class VideoGenerator:
         # Generate unique filename
         timestamp = int(time.time())
         user_suffix = f"_user{user_id}" if user_id else ""
-        safe_prompt = "".join(c for c in prompt[:30] if c.isalnum() or c == " ")
-        safe_prompt = safe_prompt.replace(" ", "_")
+        # No prompt text in the name: it reaches disk, logs and the Discord attachment
+        video_id = uuid.uuid4().hex[:8]
         
-        filename = f"video_{timestamp}{user_suffix}_{safe_prompt}.mp4"
+        filename = f"video_{timestamp}{user_suffix}_{video_id}.mp4"
         output_path = str(Path(output_dir) / filename)
         
         self.logger.info(f"Generating video: prompt of {len(prompt)} chars")
@@ -505,7 +507,12 @@ class VideoGenerator:
                 image_path=image_path,
                 **kwargs
             )
-            self.logger.info(f"Video generated: {result_path}")
+            try:
+                size = Path(result_path).stat().st_size
+            except OSError:
+                size = "unknown"
+            self.logger.info(f"Video generated: id={video_id} bytes={size}")
+            self.logger.debug(f"Video saved to: {result_path}")
             return result_path
         except Exception as e:
             self.logger.error(f"Video generation failed: {e}")
