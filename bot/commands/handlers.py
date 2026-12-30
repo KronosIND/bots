@@ -13,6 +13,7 @@ import discord
 
 from core.config import JenniferConfig
 from core.persistent_queue import Task, PersistentQueue
+from utils import operator_state
 from utils.content_safety import REFUSAL_MESSAGE
 from utils.sanitization import contains_prohibited_minor_content
 from .music import MusicPlayer, get_player, music_players
@@ -242,7 +243,11 @@ async def handle_draw_command(
     **kwargs
 ):
     """Handle !draw and !send commands."""
-    
+
+    if operator_state.is_paused():
+        await message.channel.send(operator_state.PAUSED_MESSAGE)
+        return
+
     # Check permissions
     if isinstance(message.channel, discord.TextChannel):
         bot_member = message.guild.me
@@ -292,6 +297,10 @@ async def handle_txt2vid_command(
         await message.channel.send("❌ Video generation not configured. Set ZaiAPIKey in config.")
         return
     
+    if operator_state.is_paused():
+        await message.channel.send(operator_state.PAUSED_MESSAGE)
+        return
+
     # Parse prompt
     prompt, image_path = await _parse_video_prompt(command)
     
@@ -846,6 +855,16 @@ async def handle_status_command(
     except Exception as e:
         openclaw_status = f"🔴 {str(e)[:30]}"
     
+    # Operator stop flag (shared with the OpenClaw skills on this host)
+    stop = operator_state.stop_state()
+    if stop:
+        embed.color = 0xff0000
+        details = " — ".join(part for part in (stop.ts, stop.reason[:100]) if part)
+        operator_status = "🛑 Paused by operator" + (f" ({details})" if details else "")
+    else:
+        operator_status = "🟢 Running"
+    embed.add_field(name="Operator Stop Flag", value=operator_status, inline=False)
+
     embed.add_field(name="OpenClaw Gateway", value=openclaw_status, inline=False)
     
     # Check LocalAI

@@ -478,12 +478,21 @@ def get_tier_from_score(score: float, task_type: str) -> ModelTier:
         return ModelTier.HIGHSPEED
 
 
-def check_budget_override(current_spend: float, requested_tier: ModelTier) -> Optional[ModelTier]:
+def check_budget_override(
+    current_spend: float,
+    requested_tier: ModelTier,
+    monthly_budget: Optional[float] = None
+) -> Optional[ModelTier]:
     """
     Check if budget constraints force a tier downgrade.
     Returns the tier to use, or None if no override needed.
+
+    ``monthly_budget`` is the limit to measure against (e.g. from the shared budget file);
+    MONTHLY_BUDGET is used when it is missing or not positive.
     """
-    budget_percent = (current_spend / MONTHLY_BUDGET) * 100
+    if not monthly_budget or monthly_budget <= 0:
+        monthly_budget = MONTHLY_BUDGET
+    budget_percent = (current_spend / monthly_budget) * 100
     
     # 95% budget - force free tier
     if budget_percent >= 95:
@@ -504,7 +513,8 @@ def route_message(
     current_spend: float = 0.0,
     user_id: Optional[str] = None,
     user_name: Optional[str] = None,
-    config: Optional[Dict[str, Any]] = None
+    config: Optional[Dict[str, Any]] = None,
+    monthly_budget: Optional[float] = None
 ) -> RoutingDecision:
     """
     Main routing function - determines the best model for a message.
@@ -516,6 +526,7 @@ def route_message(
         user_id: Discord user ID (for logging)
         user_name: Discord username (for logging)
         config: Optional config dict with model_router section for custom model mappings
+        monthly_budget: Budget limit for current_spend (defaults to MONTHLY_BUDGET)
     
     Returns:
         RoutingDecision with tier, model, score, reason, and token estimate
@@ -565,7 +576,7 @@ def route_message(
     tier = get_tier_from_score(score, task_type)
     
     # 4. Check budget constraints
-    budget_override = check_budget_override(current_spend, tier)
+    budget_override = check_budget_override(current_spend, tier, monthly_budget)
     if budget_override:
         tier = budget_override
         reason = f"budget_forced_{tier.value}"

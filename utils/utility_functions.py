@@ -5,7 +5,7 @@ import json
 import aiohttp
 import os
 from openai import AsyncOpenAI
-from utils import content_safety
+from utils import content_safety, operator_state
 from utils.openclaw import generate_openclaw_response
 
 __all__ = [
@@ -106,6 +106,10 @@ async def try_generate_response(client, config, user_id, discord_username, user_
 						logging.warning("OpenClaw did not return a string response.")
 					return None
 			else:
+				if operator_state.is_paused():
+					logging.warning("Operator stop flag is set - not sending chat request")
+					return [operator_state.PAUSED_MESSAGE]
+
 				turns = (list(history) if prompt else []) + [m for m in messages if m['role'] != 'system']
 				request = turns.pop()['content'] if turns else ""
 				character = content_safety.character_of(config)

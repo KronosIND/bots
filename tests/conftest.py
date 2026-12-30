@@ -64,6 +64,24 @@ def meaning_check(monkeypatch):
 
 
 # =============================================================================
+# Operator State (stop flag / shared budget file)
+# =============================================================================
+
+@pytest.fixture(autouse=True)
+def operator_files(monkeypatch, tmp_path):
+    """Point the stop flag and budget file at an empty temp dir, never at a real ~/.openclaw."""
+    from utils import operator_state
+
+    root = tmp_path / "openclaw-root"
+    monkeypatch.setenv("OPENCLAW_ROOT_HOME", str(root))
+    monkeypatch.delenv("OPENCLAW_STOP_FLAG", raising=False)
+    monkeypatch.delenv("OPENCLAW_BUDGET_FILE", raising=False)
+    operator_state.clear_cache()
+    yield root
+    operator_state.clear_cache()
+
+
+# =============================================================================
 # Temporary Directory Fixtures
 # =============================================================================
 

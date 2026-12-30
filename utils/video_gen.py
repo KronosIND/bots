@@ -24,7 +24,7 @@ from urllib.parse import urljoin
 import aiohttp
 
 from core.config import VideoConfig
-from utils import content_safety
+from utils import content_safety, operator_state
 try:
     from utils.rate_limiter import TokenBucket
 except ImportError:
@@ -458,6 +458,7 @@ class VideoGenerator:
         """Generate video with rate limiting.
 
         Raises ContentRefused if content_safety refuses the prompt.
+        Raises OperatorPaused while the operator stop flag is set.
         
         Args:
             prompt: Text description of the video to generate
@@ -470,6 +471,7 @@ class VideoGenerator:
         Returns:
             Path to the generated video file
         """
+        operator_state.ensure_not_paused()
         await content_safety.ensure_allowed(prompt, content_safety.VIDEO, history=history)
 
         # Check rate limit

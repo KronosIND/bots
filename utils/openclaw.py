@@ -12,7 +12,7 @@ import hashlib
 
 from nacl.signing import SigningKey
 
-from utils import content_safety
+from utils import content_safety, operator_state
 from utils.ssl_config import SSLConfigManager
 from core.tracing import get_tracer, SpanStatus
 from core.service_health import ServiceRegistry
@@ -454,7 +454,7 @@ class OpenClawClient:
             logging.info(f"Successfully deleted agent {agent_id}.")
             
             # 3. Also try to delete the 'pretty' ID that might have been created by mistake
-            bot_name = "Jennifer" # Default
+            bot_name = self.prefix  # Persona name from config ("Name"), not hard-coded
             pretty_id = re.sub(r'[^a-z0-9-]', '-', f"{bot_name} ({user_name})").lower().strip('-')
             pretty_id = re.sub(r'-+', '-', pretty_id)
             
@@ -581,12 +581,20 @@ class OpenClawClient:
             return config
         
         try:
+            # Real spend from the shared budget file, if the model-router skill wrote one.
+            # Without it the router is called exactly as before (no budget pressure).
+            budget_kwargs = {}
+            budget = operator_state.read_budget()
+            if budget is not None:
+                budget_kwargs = {"current_spend": budget.spent, "monthly_budget": budget.limit}
+
             # Route the message
             decision = route_message(
                 message=last_message,
                 default_model=config.get("OpenClawmodel", "chat"),
                 user_id=user_id,
-                user_name=user_name
+                user_name=user_name,
+                **budget_kwargs
             )
             
             # Log routing decision
@@ -619,8 +627,16 @@ class OpenClawClient:
         Returns response content or error message.
         """
         try:
-            # TEMP: log outbound payload
-            logging.info(f"[DEBUG] Outbound payload:\n{json.dumps(payload, indent=2)}")
+            # Sizes and ids only at INFO; message text stays out of normal logs.
+            outbound = payload.get("messages") or []
+            logging.info(
+                f"Outbound chat request: model={payload.get('model')} "
+                f"agent={payload.get('agent')} session={payload.get('user')} "
+                f"messages={len(outbound)} "
+                f"chars={sum(len(str(m.get('content', ''))) for m in outbound)}"
+            )
+            if logging.getLogger().isEnabledFor(logging.DEBUG):
+                logging.debug(f"Outbound payload:\n{json.dumps(payload, indent=2)}")
 
             ssl_context = SSLConfigManager.get_ssl_context(self.url)
             async with session.post(
@@ -633,8 +649,11 @@ class OpenClawClient:
                 if resp.status == 200:
                     data = await resp.json()
                     content = data.get("choices", [{}])[0].get("message", {}).get("content")
-                    # TEMP: log inbound response
-                    logging.info(f"[DEBUG] Inbound response:\n{content}")
+                    logging.info(
+                        f"Inbound chat response: model={data.get('model')} "
+                        f"id={data.get('id')} chars={len(content or '')}"
+                    )
+                    logging.debug(f"Inbound response:\n{content}")
                     return content
                 
                 error_text = await resp.text()
@@ -675,6 +694,10 @@ class OpenClawClient:
         Both the request and the reply go through content_safety first. ``context`` is earlier
         conversation that isn't in ``messages`` but matters for judging the request.
         """
+        if operator_state.is_paused():
+            logging.warning("Operator stop flag is set - not sending chat request")
+            return operator_state.PAUSED_MESSAGE
+
         turns = list(context or []) + [m for m in messages if m.get("role") != "system"]
         request = turns.pop().get("content") if turns else ""
         character = content_safety.character_of(config)

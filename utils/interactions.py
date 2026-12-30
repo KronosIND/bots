@@ -13,6 +13,7 @@ import asyncio
 import textwrap
 
 from core.config import JenniferConfig
+from utils import operator_state
 from utils.utility_functions import generate_response
 
 logger = logging.getLogger(__name__)
@@ -140,6 +141,12 @@ async def handle_message_processing(
     user_name = message.author.display_name
     
     try:
+        # Operator stop flag: answer briefly, start no generation, keep history untouched
+        if operator_state.is_paused():
+            logger.warning("Operator stop flag is set - not generating a reply")
+            await channel.send(operator_state.PAUSED_MESSAGE)
+            return
+
         # Add user message to history
         await add_message_to_history(
             config, 'user', user_id, user_name,

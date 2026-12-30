@@ -25,7 +25,7 @@ from bot.commands.handlers import (
     active_users,
 )
 from bot.commands.music import cleanup_empty_voice_channels
-from utils import content_safety
+from utils import content_safety, operator_state
 from utils.sanitization import contains_prohibited_minor_content
 
 logger = logging.getLogger(__name__)
@@ -312,6 +312,8 @@ class JenniferBot(discord.AutoShardedClient):
             
         except content_safety.ContentRefused as refusal:
             await vid_msg.edit(content=str(refusal))
+        except operator_state.OperatorPaused as paused:
+            await vid_msg.edit(content=str(paused))
         except Exception as e:
             logger.exception(f"Video generation failed: {e}")
             await vid_msg.edit(content=f"{vid_msg.content}\n\n❌ Video generation failed: {str(e)[:200]}")

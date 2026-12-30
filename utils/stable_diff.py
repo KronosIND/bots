@@ -8,7 +8,7 @@ from typing import Optional
 from PIL import Image
 
 from integrations.image_generation import create_adapter, PromptFormatter, ComfyUIAdapter, InvokeAIAdapter
-from utils import content_safety
+from utils import content_safety, operator_state
 
 
 async def generate_image_with_sd(prompt: str) -> str:
@@ -62,6 +62,9 @@ async def generate_image_with_sd(prompt: str) -> str:
     sd_api_url = config["SDURL"]
     if not sd_api_url:
         return "Error: SD_API_URL environment variable not set"
+
+    if operator_state.is_paused():
+        return f"Error: {operator_state.PAUSED_MESSAGE}"
 
     full_prompt = f"{config['SDPositivePrompt']} {prompt}"
     if await content_safety.must_refuse(full_prompt, content_safety.IMAGE):

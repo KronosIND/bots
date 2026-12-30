@@ -10,7 +10,7 @@ from utils.utility_functions import (
     generate_response,
     try_generate_response,
 )
-from utils import content_safety
+from utils import content_safety, operator_state
 from utils.model_router import detect_uncensored_content
 from utils.sanitization import contains_prohibited_minor_content
 from PIL import Image
@@ -31,6 +31,12 @@ async def handle_image_generation(config, message, user_message_histories, bot, 
 
 		if contains_prohibited_minor_content(message.content):
 			await draw_msg.edit(content=content_safety.REFUSAL_MESSAGE)
+			return
+
+		# --- Operator stop flag: start nothing new while it is set ---
+		if operator_state.is_paused():
+			await draw_msg.edit(content=operator_state.PAUSED_MESSAGE)
+			logging.warning("Operator stop flag is set, skipping image generation")
 			return
 
 		# --- Service health gate ---
@@ -87,6 +93,8 @@ async def handle_image_generation(config, message, user_message_histories, bot, 
 				logging.error("Failed to fetch the model. Skipping image generation.")
 	except content_safety.ContentRefused as refusal:
 		await draw_msg.edit(content=str(refusal))
+	except operator_state.OperatorPaused as paused:
+		await draw_msg.edit(content=str(paused))
 	except Exception as e:
 		logging.error("An error occurred during image generation: " + str(e))
 		ServiceRegistry.get("sd_backend").mark_failure(str(e))
@@ -223,7 +231,9 @@ async def stable_diffusion_generate_image(config, prompt, upscale, history=None)
 	
 	Supports Automatic1111, ComfyUI, and InvokeAI backends.
 	Raises ContentRefused if content_safety refuses the full prompt.
+	Raises OperatorPaused while the operator stop flag is set.
 	"""
+	operator_state.ensure_not_paused()
 	full_prompt = " ".join(
 		part for part in (str(config.get("SDPositivePrompt") or ""), content_safety.as_text(prompt)) if part.strip()
 	)
